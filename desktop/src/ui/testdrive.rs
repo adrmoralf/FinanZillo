@@ -76,7 +76,8 @@ impl Shots {
                 "ops" => ws.core.portfolio().items.into_iter().next().map(|inv| Modal::Ops(super::forms::OpsForm { inv_id: inv.id, name: inv.name, ty: 0, units: String::new(), amount: String::new(), date: crate::util::today_str(), error: String::new(), broker_units: String::new(), broker_value: "802,39".into() })).unwrap_or(Modal::None),
                 "ficha-nomina" => ws.core.payslips().last().map(|p| Modal::Payslip { id: p.id }).unwrap_or(Modal::None),
                 "editar" => ws.core.recent(1).first().map(Modal::edit_tx).unwrap_or(Modal::None),
-                "ficha" => ws.core.resolve_category("Ocio", "gasto").map(|id| Modal::CategoryDetail { id, month: ws.month.clone() }).unwrap_or(Modal::None),
+                // La categoría con más gasto del mes (con datos que enseñar).
+                "ficha" => ws.core.summary(&ws.month).by_category.iter().find_map(|c| c.id).map(|id| Modal::CategoryDetail { id, month: ws.month.clone() }).unwrap_or(Modal::None),
                 "cuenta" => ws.cache.accounts.iter().find(|a| a.apy > 0.0).or(ws.cache.accounts.first()).map(Modal::edit_account).unwrap_or(Modal::None),
                 _ => Modal::None,
             };
@@ -94,6 +95,11 @@ impl Shots {
             if opt == "importar" || opt == "guardar" {
                 let paths: Vec<std::path::PathBuf> = std::env::var("FZ_NOMINAS").unwrap_or_default().split(';').filter(|s| !s.is_empty()).map(std::path::PathBuf::from).collect();
                 super::views::nominas::import_files(ws, paths);
+            }
+            // «renta:madrid»: comunidad de ejemplo para la captura (datos de prueba).
+            if base == "renta" && crate::ledger::renta::region(opt).is_some() {
+                let _ = ws.core.set_setting("renta_ccaa", opt);
+                let _ = ws.core.set_setting("renta_edad", "35a64");
             }
             if opt == "pdf" {
                 let out = self.dir.join("informe.pdf");

@@ -15,7 +15,7 @@
 
 ![Pantalla del mes: saldo del mes en grande, anillos de gastos e ingresos por categoría, el pulso de gasto de 12 meses y, a la derecha, cuentas, patrimonio y presupuestos](docs/capturas/mes.png)
 
-> Las capturas usan **datos ficticios** generados con `finanzillo --demo`. Ningún dato es real.
+> Las capturas usan **datos ficticios** generados con `finanzillo --demo` (también las nóminas, de una «Empresa Demo SL»). Ningún dato es real.
 
 ## Qué es
 
@@ -47,6 +47,10 @@ FinanZillo es una app de finanzas personales hecha para usarse a diario: apuntas
 | **Inversiones** con su línea de 30 días. | **Tema claro**. |
 | ![Nuevo movimiento](docs/capturas/mes-nuevo.png) | ![Objetivos de ahorro](docs/capturas/objetivos.png) |
 | **Nuevo movimiento** (`Ctrl+N`): importe grande, categorías con su color. | **Objetivos** de ahorro con su cuota mensual. |
+| ![Nóminas: cifras del año, gráfica mes a mes y lista](docs/capturas/nominas.png) | ![Renta: resultado estimado y cálculo paso a paso](docs/capturas/renta.png) |
+| **Nóminas**: importadas desde PDF, con su evolución y los cambios de un mes a otro. | **Renta**: si estás obligado, cuánto saldría y el cálculo explicado. |
+| ![Ficha de una nómina](docs/capturas/nominas-ficha.png) | ![Recurrentes y suscripciones detectadas](docs/capturas/recurrentes.png) |
+| **Ficha de una nómina**: devengos, deducciones y lo que paga la empresa. | **Recurrentes** y suscripciones detectadas. |
 
 <p align="center"><img src="docs/capturas/bloqueo.png" width="480" alt="Pantalla de desbloqueo con contraseña"></p>
 
