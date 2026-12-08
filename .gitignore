@@ -9,6 +9,7 @@ desktop/target/
 *.db-shm
 *.sqlite
 *.csv
+*.pdf
 data/
 .env
 certs/

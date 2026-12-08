@@ -91,16 +91,7 @@ fn shell(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         let rect = egui::Rect::from_center_size(avail.center() - vec2(0.0, 30.0), vec2(col_w, 520.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.label(RichText::new("FinanZillo").font(theme::display(46.0)).color(pal.ink));
-            ui.add_space(4.0);
-            // Tira de códigos de color, como en las fundas.
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for c in ["#898781", "#2a78d6", "#eda100", "#e34948"] {
-                    w::color_strip(ui, theme::cat_color(c), vec2(34.0, 10.0));
-                }
-                w::color_strip(ui, pal.ink, vec2(34.0, 10.0));
-            });
-            ui.add_space(28.0);
+            ui.add_space(24.0);
             add(ui);
         });
         let painter = ui.painter();
@@ -390,8 +381,8 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         if let Some(sh) = &mut self.shots {
             // En las capturas se ignora el ratón real (sin tooltips ni filas
-            // resaltadas por dónde estuviera el cursor), salvo en «mes:clic».
-            if sh.current() != Some("mes:clic") {
+            // resaltadas por dónde estuviera el cursor), salvo en los pasos «…:clic».
+            if !sh.is_click_step() {
                 raw.events.retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }));
                 raw.events.push(egui::Event::PointerGone);
             }

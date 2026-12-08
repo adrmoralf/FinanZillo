@@ -25,6 +25,8 @@ pub struct Investment {
     pub manual_price: Option<f64>,
     pub price_eur: Option<f64>,
     pub price_fetched_at: Option<String>,
+    /// Bolsa y hora de la cotización.
+    pub price_source: Option<String>,
     pub value_cents: Option<i64>,
     pub history: Vec<(String, f64)>,
 }
@@ -74,7 +76,8 @@ pub struct SymbolHit {
 
 pub struct PriceResult {
     pub key: String,
-    pub price: Result<f64, String>,
+    /// Precio en EUR y de dónde sale.
+    pub price: Result<(f64, String), String>,
 }
 
 fn agent() -> ureq::Agent {
@@ -103,7 +106,19 @@ fn enc(s: &str) -> String {
         .collect()
 }
 
+struct Quote {
+    price: f64,
+    currency: String,
+    /// Hora de la última cotización (segundos Unix).
+    time: Option<i64>,
+    exchange: String,
+}
+
 fn yahoo_quote(agent: &ureq::Agent, symbol: &str) -> Result<(f64, String), String> {
+    yahoo_quote_full(agent, symbol).map(|q| (q.price, q.currency))
+}
+
+fn yahoo_quote_full(agent: &ureq::Agent, symbol: &str) -> Result<Quote, String> {
     let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{}?range=1d&interval=1d", enc(symbol));
     let data = get_json(agent, &url).map_err(|e| {
         if e == "404" {
@@ -114,21 +129,55 @@ fn yahoo_quote(agent: &ureq::Agent, symbol: &str) -> Result<(f64, String), Strin
     })?;
     let meta = &data["chart"]["result"][0]["meta"];
     let price = meta["regularMarketPrice"].as_f64().ok_or("Símbolo no encontrado en Yahoo")?;
-    let cur = meta["currency"].as_str().unwrap_or("EUR").to_string();
-    Ok((price, cur))
+    let currency = meta["currency"].as_str().unwrap_or("EUR").to_string();
+    let exchange = meta["fullExchangeName"].as_str().or(meta["exchangeName"].as_str()).unwrap_or("").to_string();
+    Ok(Quote { price, currency, time: meta["regularMarketTime"].as_i64(), exchange })
 }
 
-/// Precio en EUR por unidad (red). `fx` cachea los tipos de cambio de esta tanda.
-fn fetch_one(agent: &ureq::Agent, provider: &str, symbol: &str, fx: &mut HashMap<String, f64>) -> Result<f64, String> {
+/// Una cotización de más de una semana no vale: hay bolsas secundarias donde
+/// un ETF apenas cotiza y Yahoo devuelve un precio de hace años.
+const MAX_QUOTE_AGE_DAYS: i64 = 7;
+
+fn quote_age_days(q: &Quote) -> Option<i64> {
+    q.time.map(|t| (chrono::Utc::now().timestamp() - t) / 86400)
+}
+
+fn quote_when(q: &Quote) -> String {
+    q.time
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|d| d.with_timezone(&chrono::Local).format("%d/%m %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// Precio en EUR por unidad y de dónde sale («Xetra · 08/12 17:29»).
+/// `fx` cachea los tipos de cambio de esta tanda.
+fn fetch_one(agent: &ureq::Agent, provider: &str, symbol: &str, fx: &mut HashMap<String, f64>) -> Result<(f64, String), String> {
     if provider == "coingecko" {
         let id = symbol.to_lowercase();
         let data = get_json(agent, &format!("https://api.coingecko.com/api/v3/simple/price?ids={}&vs_currencies=eur", enc(&id)))?;
-        return data[&id]["eur"].as_f64().ok_or_else(|| "Id no encontrado en CoinGecko".to_string());
+        return data[&id]["eur"].as_f64().map(|p| (p, "CoinGecko".to_string())).ok_or_else(|| "Id no encontrado en CoinGecko".to_string());
     }
-    let (price, cur) = yahoo_quote(agent, symbol)?;
-    if cur.eq_ignore_ascii_case("EUR") {
-        return Ok(price);
+    let q = yahoo_quote_full(agent, symbol)?;
+    if let Some(age) = quote_age_days(&q).filter(|a| *a > MAX_QUOTE_AGE_DAYS) {
+        // ¿Cotiza al día en Xetra? Se sugiere ese símbolo.
+        let base = symbol.split('.').next().unwrap_or(symbol);
+        let alt = format!("{base}.DE");
+        let hint = if !alt.eq_ignore_ascii_case(symbol) {
+            yahoo_quote_full(agent, &alt)
+                .ok()
+                .filter(|a| quote_age_days(a).is_some_and(|d| d <= MAX_QUOTE_AGE_DAYS))
+                .map(|a| format!(" Usa «{alt}» ({}, {} {} hoy).", a.exchange, format!("{:.2}", a.price).replace('.', ","), a.currency))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        return Err(format!("el precio en {} es de hace {age} días (no se usa).{hint}", if q.exchange.is_empty() { "esa bolsa".to_string() } else { q.exchange.clone() }));
     }
+    let source = format!("{} · {}", q.exchange, quote_when(&q)).trim_matches([' ', '·']).to_string();
+    if q.currency.eq_ignore_ascii_case("EUR") {
+        return Ok((q.price, source));
+    }
+    let cur = q.currency;
     let base = if cur == "GBp" { "GBP".to_string() } else { cur.to_uppercase() };
     let rate = match fx.get(&base) {
         Some(r) => *r,
@@ -138,8 +187,8 @@ fn fetch_one(agent: &ureq::Agent, provider: &str, symbol: &str, fx: &mut HashMap
             r
         }
     };
-    let p = if cur == "GBp" { price / 100.0 } else { price };
-    Ok(p / rate)
+    let p = if cur == "GBp" { q.price / 100.0 } else { q.price };
+    Ok((p / rate, format!("{source} · en {base}, convertido a EUR")))
 }
 
 /// Descarga precios (en un hilo de fondo). Entrada: (proveedor, símbolo).
@@ -201,6 +250,9 @@ pub fn search_symbols(provider: &str, query: &str) -> Vec<SymbolHit> {
             r = yahoo(last);
         }
     }
+    // Primero Xetra: es donde cotizan al día los ETF europeos en euros (la
+    // que suelen usar los brókers); las bolsas regionales pueden ir con retraso.
+    r.sort_by_key(|h| !h.exchange.to_uppercase().contains("XETRA"));
     r
 }
 
@@ -233,15 +285,16 @@ impl Core {
                 inv.price_eur = inv.manual_price;
             } else {
                 let key = format!("{}:{}", inv.provider, inv.symbol.to_lowercase());
-                if let Some((p, at)) = self
+                if let Some((p, at, src)) = self
                     .conn
-                    .query_row("SELECT price, fetched_at FROM price_cache WHERE key = ?", [key], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_row("SELECT price, fetched_at, source FROM price_cache WHERE key = ?", [key], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))
                     .optional()
                     .ok()
                     .flatten()
                 {
                     inv.price_eur = Some(p);
                     inv.price_fetched_at = Some(at);
+                    inv.price_source = Some(src).filter(|s| !s.is_empty());
                 }
             }
             inv.value_cents = inv.price_eur.map(|p| (inv.units * p * 100.0).round() as i64);
@@ -284,11 +337,11 @@ impl Core {
         let mut errors = Vec::new();
         for r in results {
             match &r.price {
-                Ok(p) => {
+                Ok((p, source)) => {
                     let _ = self.conn.execute(
-                        "INSERT INTO price_cache (key, price, fetched_at) VALUES (?, ?, datetime('now', 'localtime'))
-                         ON CONFLICT(key) DO UPDATE SET price = excluded.price, fetched_at = excluded.fetched_at",
-                        params![r.key, p],
+                        "INSERT INTO price_cache (key, price, fetched_at, source) VALUES (?, ?, datetime('now', 'localtime'), ?)
+                         ON CONFLICT(key) DO UPDATE SET price = excluded.price, fetched_at = excluded.fetched_at, source = excluded.source",
+                        params![r.key, p, source],
                     );
                 }
                 Err(e) => errors.push(format!("{}: {e}", r.key.split_once(':').map(|x| x.1).unwrap_or(&r.key).to_uppercase())),
@@ -415,6 +468,12 @@ impl Core {
             if op.ty == "compra" {
                 units += op.units;
                 cost += op.amount_cents;
+            } else if op.ty == "ajuste" {
+                // Corrección de participaciones (cuadrar con el bróker): no cambia lo invertido.
+                units += op.units;
+                if units < -1e-9 {
+                    return err(format!("El ajuste del {} deja las unidades en negativo", op.date));
+                }
             } else {
                 if op.units > units + 1e-9 {
                     return err(format!("La venta del {} deja las unidades en negativo", op.date));
@@ -440,10 +499,11 @@ impl Core {
     }
 
     pub fn add_op(&mut self, inv_id: i64, ty: &str, units: f64, amount_cents: i64, date: &str) -> R<()> {
-        if ty != "compra" && ty != "venta" {
-            return err("El tipo debe ser compra o venta");
+        if !["compra", "venta", "ajuste"].contains(&ty) {
+            return err("El tipo debe ser compra, venta o ajuste");
         }
-        if !(units.is_finite() && units > 0.0) {
+        let ok_units = if ty == "ajuste" { units.is_finite() && units != 0.0 } else { units.is_finite() && units > 0.0 };
+        if !ok_units {
             return err("Unidades no válidas");
         }
         if amount_cents < 0 {
@@ -463,6 +523,21 @@ impl Core {
         }
         self.touch();
         Ok(())
+    }
+
+    /// Deja la posición con exactamente `target` participaciones (las que
+    /// muestra el bróker) con una operación de ajuste, sin cambiar lo invertido.
+    pub fn set_units(&mut self, inv_id: i64, target: f64) -> R<f64> {
+        if !(target.is_finite() && target >= 0.0) {
+            return err("Participaciones no válidas");
+        }
+        let current = self.replay_ops(inv_id)?.units;
+        let diff = ((target - current) * 1e9).round() / 1e9;
+        if diff == 0.0 {
+            return Ok(0.0);
+        }
+        self.add_op(inv_id, "ajuste", diff, 0, &util::today_str())?;
+        Ok(diff)
     }
 
     pub fn delete_op(&mut self, op_id: i64) -> R<()> {
@@ -490,6 +565,37 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::super::test_core;
+
+    /// Con red: IUSQ.DE (Xetra) da precio de hoy; IUSQ.F (precio de 2023) se
+    /// rechaza y sugiere IUSQ.DE.
+    #[test]
+    #[ignore = "usa la red (Yahoo)"]
+    fn cotizacion_anticuada() {
+        let r = super::fetch_prices(vec![("yahoo".into(), "IUSQ.DE".into()), ("yahoo".into(), "IUSQ.F".into())]);
+        for x in &r {
+            println!("{} → {:?}", x.key, x.price);
+        }
+        assert!(r[0].price.is_ok());
+        let e = r[1].price.as_ref().unwrap_err();
+        assert!(e.contains("IUSQ.DE"), "{e}");
+    }
+
+    #[test]
+    fn cuadrar_participaciones() {
+        let mut c = test_core();
+        let id = c.save_investment(None, "ETF de prueba", "manual", "", 7.5, 75000, Some(100.0)).unwrap();
+        // El bróker dice 7,5432: se ajusta sin tocar lo invertido.
+        let d = c.set_units(id, 7.5432).unwrap();
+        assert!((d - 0.0432).abs() < 1e-9);
+        let r = c.replay_ops(id).unwrap();
+        assert!((r.units - 7.5432).abs() < 1e-9);
+        assert_eq!(r.cost_cents, 75000);
+        assert_eq!(c.set_units(id, 7.5432).unwrap(), 0.0, "ya cuadra");
+        // Una venta posterior usa el coste medio con las unidades ajustadas.
+        c.add_op(id, "venta", 3.7716, 40000, &crate::util::today_str()).unwrap();
+        let r = c.replay_ops(id).unwrap();
+        assert_eq!(r.realized_gain_cents, 2500, "vende la mitad: coste 375 €, cobra 400 €");
+    }
 
     #[test]
     fn coste_medio() {

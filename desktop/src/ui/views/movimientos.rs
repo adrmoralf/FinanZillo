@@ -221,7 +221,9 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
     let mut acc_opts: Vec<(String, String)> = vec![(String::new(), "Todas las cuentas".into())];
     acc_opts.extend(ws.cache.accounts.iter().map(|a| (a.name.clone(), a.name.clone())));
     let st = &mut ws.views.mov;
-    ui.horizontal(|ui| {
+    // Con la ventana estrecha los filtros bajan de línea en vez de salirse.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
         let r = w::text_field(ui, &mut st.q, "Buscar · #etiqueta · Ctrl+F", 300.0);
         if st.focus_search {
             r.request_focus();

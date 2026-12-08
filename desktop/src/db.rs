@@ -77,7 +77,8 @@ CREATE TABLE IF NOT EXISTS investments (
 CREATE TABLE IF NOT EXISTS price_cache (
   key        TEXT PRIMARY KEY,
   price      REAL NOT NULL,
-  fetched_at TEXT NOT NULL
+  fetched_at TEXT NOT NULL,
+  source     TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS goals (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -116,8 +117,8 @@ CREATE TABLE IF NOT EXISTS budget_history (
 CREATE TABLE IF NOT EXISTS investment_ops (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   investment_id INTEGER NOT NULL REFERENCES investments(id) ON DELETE CASCADE,
-  type          TEXT NOT NULL CHECK (type IN ('compra','venta')),
-  units         REAL NOT NULL CHECK (units > 0),
+  type          TEXT NOT NULL CHECK (type IN ('compra','venta','ajuste')),
+  units         REAL NOT NULL CHECK (units <> 0),
   amount_cents  INTEGER NOT NULL CHECK (amount_cents >= 0),
   date          TEXT NOT NULL,
   created_at    TEXT NOT NULL DEFAULT (datetime('now'))
@@ -135,6 +136,52 @@ CREATE TABLE IF NOT EXISTS interest_postings (
   amount_cents   INTEGER NOT NULL,
   created_at     TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (account, month)
+);
+-- Nóminas: solo datos económicos y laborales (nunca DNI ni nº de afiliación).
+CREATE TABLE IF NOT EXISTS payslips (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  employer          TEXT NOT NULL DEFAULT '',
+  job_title         TEXT NOT NULL DEFAULT '',
+  category          TEXT NOT NULL DEFAULT '',
+  kind              TEXT NOT NULL DEFAULT 'mensual',
+  period_from       TEXT NOT NULL,
+  period_to         TEXT NOT NULL,
+  days              INTEGER NOT NULL DEFAULT 0,
+  pay_date          TEXT NOT NULL,
+  gross_cents       INTEGER NOT NULL DEFAULT 0,
+  deductions_cents  INTEGER NOT NULL DEFAULT 0,
+  net_cents         INTEGER NOT NULL DEFAULT 0,
+  base_cc_cents     INTEGER NOT NULL DEFAULT 0,
+  base_cp_cents     INTEGER NOT NULL DEFAULT 0,
+  base_irpf_cents   INTEGER NOT NULL DEFAULT 0,
+  irpf_pct          REAL NOT NULL DEFAULT 0,
+  irpf_cents        INTEGER NOT NULL DEFAULT 0,
+  ss_cents          INTEGER NOT NULL DEFAULT 0,
+  employer_ss_cents INTEGER NOT NULL DEFAULT 0,
+  tx_id             INTEGER,
+  source            TEXT NOT NULL DEFAULT '',
+  created_at        TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS payslip_lines (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  payslip_id   INTEGER NOT NULL REFERENCES payslips(id) ON DELETE CASCADE,
+  side         TEXT NOT NULL,
+  code         TEXT NOT NULL DEFAULT '',
+  concept      TEXT NOT NULL,
+  qty          REAL NOT NULL DEFAULT 0,
+  price_cents  INTEGER NOT NULL DEFAULT 0,
+  base_cents   INTEGER NOT NULL DEFAULT 0,
+  rate         REAL NOT NULL DEFAULT 0,
+  amount_cents INTEGER NOT NULL DEFAULT 0,
+  salarial     INTEGER NOT NULL DEFAULT 1,
+  pos          INTEGER NOT NULL DEFAULT 0
+);
+-- Formatos de nómina aprendidos: solo rótulos y posiciones, ningún valor.
+CREATE TABLE IF NOT EXISTS payslip_templates (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name       TEXT NOT NULL,
+  rules      TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 "#;
 
@@ -194,6 +241,34 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if !columns(conn, "goals").is_empty() {
         add_column(conn, "goals", "deadline", "deadline TEXT")?;
+    }
+    // Operaciones de inversión: se añadió el tipo «ajuste» (cuadrar con el
+    // bróker, unidades que pueden ser negativas). SQLite no cambia un CHECK:
+    // se rehace la tabla conservando las filas.
+    let ops_sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'investment_ops'", [], |r| r.get(0)).ok();
+    if ops_sql.is_some_and(|sql| !sql.contains("ajuste")) {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             BEGIN;
+             CREATE TABLE investment_ops_nueva (
+               id            INTEGER PRIMARY KEY AUTOINCREMENT,
+               investment_id INTEGER NOT NULL REFERENCES investments(id) ON DELETE CASCADE,
+               type          TEXT NOT NULL CHECK (type IN ('compra','venta','ajuste')),
+               units         REAL NOT NULL CHECK (units <> 0),
+               amount_cents  INTEGER NOT NULL CHECK (amount_cents >= 0),
+               date          TEXT NOT NULL,
+               created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+             );
+             INSERT INTO investment_ops_nueva (id, investment_id, type, units, amount_cents, date, created_at)
+               SELECT id, investment_id, type, units, amount_cents, date, created_at FROM investment_ops;
+             DROP TABLE investment_ops;
+             ALTER TABLE investment_ops_nueva RENAME TO investment_ops;
+             COMMIT;
+             PRAGMA foreign_keys = ON;",
+        )?;
+    }
+    if !columns(conn, "price_cache").is_empty() {
+        add_column(conn, "price_cache", "source", "source TEXT NOT NULL DEFAULT ''")?;
     }
     if !columns(conn, "recurring").is_empty() {
         add_column(conn, "recurring", "kind", "kind TEXT NOT NULL DEFAULT 'movimiento'")?;
@@ -289,6 +364,25 @@ pub fn guess_web_db() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migra_operaciones_antiguas() {
+        // Base con el CHECK antiguo y una compra: se rehace y admite ajustes.
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE investments (id INTEGER PRIMARY KEY);
+             INSERT INTO investments (id) VALUES (1);
+             CREATE TABLE investment_ops (id INTEGER PRIMARY KEY AUTOINCREMENT, investment_id INTEGER NOT NULL REFERENCES investments(id) ON DELETE CASCADE,
+               type TEXT NOT NULL CHECK (type IN ('compra','venta')), units REAL NOT NULL CHECK (units > 0), amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+               date TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+             INSERT INTO investment_ops (investment_id, type, units, amount_cents, date) VALUES (1, 'compra', 2.5, 25000, '2026-01-01');",
+        )
+        .unwrap();
+        migrate(&c).unwrap();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM investment_ops", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "conserva las operaciones");
+        c.execute("INSERT INTO investment_ops (investment_id, type, units, amount_cents, date) VALUES (1, 'ajuste', -0.01, 0, '2026-02-01')", []).unwrap();
+    }
 
     #[test]
     fn serializa_y_recupera() {

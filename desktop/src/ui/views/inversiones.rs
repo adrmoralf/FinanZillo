@@ -73,7 +73,12 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.add(egui::Label::new(RichText::new(&inv.name).font(theme::medium(15.0))).truncate());
                         let price = inv.price_eur.map(|p| format!("{:.2} €/ud", p).replace('.', ",")).unwrap_or_else(|| "sin precio".into());
-                        let when = inv.price_fetched_at.as_deref().map(|t| format!(" · {}", &t[..16.min(t.len())])).unwrap_or_default();
+                        // De dónde sale el precio (bolsa y hora de la cotización).
+                        let when = match (&inv.price_source, &inv.price_fetched_at) {
+                            (Some(src), _) => format!(" · {src}"),
+                            (None, Some(t)) => format!(" · {}", &t[..16.min(t.len())]),
+                            _ => String::new(),
+                        };
                         let src = if inv.provider == "manual" { "manual".to_string() } else { inv.symbol.clone() };
                         ui.add(egui::Label::new(RichText::new(format!("{src} · {} ud · {price}{when}", (inv.units * 1e4).round() / 1e4)).font(theme::mono(11.0)).color(pal.muted)).truncate());
                     });
@@ -96,7 +101,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                 });
             });
             if ops {
-                ws.modal = Modal::Ops(OpsForm { inv_id: inv.id, name: inv.name.clone(), ty: 0, units: String::new(), amount: String::new(), date: util::today_str(), error: String::new() });
+                ws.modal = Modal::Ops(OpsForm { inv_id: inv.id, name: inv.name.clone(), ty: 0, units: String::new(), amount: String::new(), date: util::today_str(), error: String::new(), broker_units: String::new(), broker_value: String::new() });
             } else if resp.clicked() {
                 ws.modal = Modal::Investment(InvestmentForm {
                     id: Some(inv.id),

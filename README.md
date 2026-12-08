@@ -26,7 +26,9 @@ FinanZillo es una app de finanzas personales hecha para usarse a diario: apuntas
 - **Cuentas que cuadran con el banco**: saldo inicial por cuenta, transferencias, ajuste para cuadrar con el saldo real y **cuentas remuneradas con TAE**: el interés se calcula a diario y el último día de cada mes se apunta como ingreso (editable si el banco pagó otra cifra).
 - **Presupuestos** por categoría y total, con historial por mes y el **ritmo de gasto** frente al mes anterior.
 - **Recurrentes**: nómina, alquiler, suscripciones, traspasos y aportaciones a inversiones se apuntan solos cada mes. Detecta pagos repetidos que parecen suscripciones.
-- **Inversiones** con precio en vivo (Yahoo Finance o CoinGecko) o manual, compras y ventas con coste medio y ganancia realizada.
+- **Inversiones** con precio en vivo (Yahoo Finance o CoinGecko) o manual, compras y ventas con coste medio y ganancia realizada. Muestra la bolsa y la hora de cada cotización, descarta precios de más de una semana (y propone el símbolo de Xetra) y permite **cuadrar con tu bróker** escribiendo sus participaciones o su valor actual.
+- **Nóminas**: importas tus nóminas en PDF (una o muchas a la vez) y la app lee periodo, conceptos, cotizaciones, IRPF, líquido y lo que paga la empresa por ti, sin guardar el PDF. Las vincula con el ingreso de nómina de tus movimientos y lo cuadra con el líquido real. Muestra la evolución mes a mes, un resumen anual para la renta, el coste para la empresa y avisos (nómina sin importar, cambios respecto al mes anterior, IRPF retenido bajo). Si un PDF tiene un formato que no conoce, lo completas una vez y aprende dónde está cada dato.
+- **Renta**: estimación de tu declaración del IRPF por año, con tus nóminas, los intereses de tus cuentas y tus ventas de inversiones. Te dice si estás obligado a declarar y si te saldrá a pagar o a devolver, y explica el cálculo paso a paso con la escala estatal, la de tu comunidad autónoma (las 15 de régimen común), la del ahorro, el mínimo personal y la reducción por rendimientos del trabajo. Orientativo: no aplica deducciones autonómicas ni familiares.
 - **Objetivos de ahorro** con fecha límite y cuota mensual sugerida.
 - **Vista anual** e **informe mensual** con conclusiones automáticas, exportable a **PDF**, HTML y Markdown.
 - **Gastos rápidos** de un clic, etiquetas, filtros y búsqueda, importación y exportación **CSV**, modo privacidad (`Ctrl+H`) y tema claro u oscuro.
@@ -57,6 +59,7 @@ FinanZillo es una app de finanzas personales hecha para usarse a diario: apuntas
 - **Entrar con el PIN de Windows** (opcional, en Ajustes): Windows Hello (PIN, huella o cara) firma con una clave guardada en el chip de seguridad del equipo y de esa firma sale la clave que abre el archivo. El PIN no se guarda en ningún sitio y la contraseña sigue valiendo siempre.
 - La única conexión a internet es para los **precios de inversiones** que tú añadas (Yahoo Finance o CoinGecko). Sin inversiones con precio en vivo, la app no sale a la red.
 - Lo que **exportas** (CSV, HTML, PDF) no va cifrado: guárdalo donde corresponda.
+- De las **nóminas** solo se guardan los datos económicos y laborales, dentro del archivo cifrado. El PDF no se copia y el DNI, el número de la Seguridad Social y la cuenta bancaria no se leen.
 
 ## Instalar
 
@@ -106,7 +109,8 @@ Estructura de `desktop/src`:
 |---|---|
 | `store.rs` | Cifrado y formato del archivo, escritura atómica, copias |
 | `db.rs` | Esquema SQLite, migraciones, memoria ↔ bytes, importación |
-| `ledger/` | Lógica: movimientos, cuentas e intereses, recurrentes, análisis, inversiones, CSV, informe |
+| `ledger/` | Lógica: movimientos, cuentas e intereses, recurrentes, análisis, inversiones, nóminas, CSV, informe |
+| `nomina/` | Lectura de nóminas en PDF (texto con posición) y formatos aprendidos |
 | `ui/` | Interfaz con [egui](https://github.com/emilk/egui): tema, componentes, gráficas, vistas y diálogos |
 | `hello.rs` | Desbloqueo con el PIN de Windows (Windows Hello) |
 | `demo.rs` | Datos de demostración ficticios |

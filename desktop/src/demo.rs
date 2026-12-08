@@ -220,8 +220,67 @@ pub fn build() -> Result<Core, String> {
         let input = TxInput { ty: "gasto".into(), amount_cents: cents, category_id: cat(&core, catn, "gasto"), note: name.into(), account: acc.into(), ..Default::default() };
         core.create_template(name, &input)?;
     }
+    // Nóminas ficticias: una por cada ingreso de nómina (se paga el día 1 la
+    // del mes anterior). En enero sube el salario base, para ver «cambios».
+    let pagos: Vec<String> = {
+        let mut st = core.conn.prepare("SELECT date FROM transactions WHERE note = 'Nómina' AND type = 'ingreso' ORDER BY date").map_err(|e| e.to_string())?;
+        st.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.filter_map(Result::ok).collect()
+    };
+    for pay in pagos {
+        let worked = util::add_months(&pay[..7], -1);
+        let d = demo_payslip(&worked, &pay);
+        core.save_payslip(None, &d, "tabla", "Banco Principal")?;
+    }
     core.apply_pending();
     Ok(core)
+}
+
+/// Nómina inventada de «Empresa Demo SL» para el mes `worked`, pagada `pay`.
+fn demo_payslip(worked: &str, pay: &str) -> crate::nomina::Draft {
+    use crate::nomina::{Draft, Line, Side};
+    let (y, _) = util::month_parts(worked);
+    let raise = worked >= format!("{y}-01").as_str() && y >= util::month_parts(&util::current_month()).0;
+    let base = if raise { 186000 } else { 180000 };
+    let dev = [("1", "Salario Base", base), ("2", "Plus Convenio", 30000), ("301", "P.E.Prorrateada", 35000)];
+    let gross: i64 = dev.iter().map(|x| x.2).sum();
+    let ss_rates = [("Cotización Contingencias Comunes (4,70%)", 4.70), ("Cotización Mecanismo Equidad Intergeneracional (0,15%)", 0.15), ("Cotización Formación Profesional (0,10%)", 0.10), ("Cotización Desempleo (1,55%)", 1.55)];
+    let mut lines: Vec<Line> = dev.iter().map(|(c, n, v)| Line { side: Side::Devengo, code: c.to_string(), concept: n.to_string(), qty: 30.0, price_cents: v / 30, amount_cents: *v, ..Default::default() }).collect();
+    let mut ss = 0;
+    for (n, r) in ss_rates {
+        let v = (gross as f64 * r / 100.0).round() as i64;
+        ss += v;
+        lines.push(Line { side: Side::Deduccion, concept: n.into(), rate: r, amount_cents: v, ..Default::default() });
+    }
+    let irpf_pct = 15.0;
+    let irpf = (gross as f64 * irpf_pct / 100.0).round() as i64;
+    lines.push(Line { side: Side::Deduccion, concept: format!("Retención I.R.P.F. ({irpf_pct:.2}%)").replace('.', ","), rate: irpf_pct, amount_cents: irpf, ..Default::default() });
+    let mut emp = 0;
+    for (n, r) in [("Contingencias Comunes", 23.60), ("Mecanismo Equidad Intergeneracional", 0.75), ("AT y EP", 1.65), ("Desempleo", 5.50), ("Formación Profesional", 0.60), ("Fondo de garantía salarial", 0.20)] {
+        let v = (gross as f64 * r / 100.0).round() as i64;
+        emp += v;
+        lines.push(Line { side: Side::Empresa, concept: n.into(), base_cents: gross, rate: r, amount_cents: v, ..Default::default() });
+    }
+    Draft {
+        employer: "EMPRESA DEMO SL".into(),
+        job_title: "Analista".into(),
+        category: "GRUPO 2 - NIVEL 3".into(),
+        kind: "mensual".into(),
+        period_from: format!("{worked}-01"),
+        period_to: util::last_day_of_month(worked),
+        days: 30,
+        pay_date: pay.to_string(),
+        gross_cents: gross,
+        deductions_cents: ss + irpf,
+        net_cents: gross - ss - irpf,
+        base_cc_cents: gross,
+        base_cp_cents: gross,
+        base_irpf_cents: gross,
+        irpf_pct,
+        irpf_cents: irpf,
+        ss_cents: ss,
+        employer_ss_cents: emp,
+        lines,
+    }
 }
 
 /// Escribe la base de demostración en `path` (SQLite normal, importable).

@@ -35,6 +35,11 @@ impl Shots {
         self.list.get(self.idx).map(String::as_str)
     }
 
+    /// Paso de clics reales («mes:clic», «nominas:clic»…).
+    pub fn is_click_step(&self) -> bool {
+        self.current().is_some_and(|c| c.ends_with(":clic"))
+    }
+
     fn view_of(name: &str) -> Option<View> {
         Some(match name {
             "mes" => View::Mes,
@@ -46,6 +51,8 @@ impl Shots {
             "objetivos" => View::Objetivos,
             "anual" => View::Anual,
             "informe" => View::Informe,
+            "nominas" => View::Nominas,
+            "renta" => View::Renta,
             "ajustes" => View::Ajustes,
             _ => return None,
         })
@@ -66,6 +73,8 @@ impl Shots {
             ws.modal = match opt {
                 "nuevo" | "apunte" => Modal::new_tx(&ws.core),
                 "transferencia" => Modal::new_transfer(),
+                "ops" => ws.core.portfolio().items.into_iter().next().map(|inv| Modal::Ops(super::forms::OpsForm { inv_id: inv.id, name: inv.name, ty: 0, units: String::new(), amount: String::new(), date: crate::util::today_str(), error: String::new(), broker_units: String::new(), broker_value: "802,39".into() })).unwrap_or(Modal::None),
+                "ficha-nomina" => ws.core.payslips().last().map(|p| Modal::Payslip { id: p.id }).unwrap_or(Modal::None),
                 "editar" => ws.core.recent(1).first().map(Modal::edit_tx).unwrap_or(Modal::None),
                 "ficha" => ws.core.resolve_category("Ocio", "gasto").map(|id| Modal::CategoryDetail { id, month: ws.month.clone() }).unwrap_or(Modal::None),
                 "cuenta" => ws.cache.accounts.iter().find(|a| a.apy > 0.0).or(ws.cache.accounts.first()).map(Modal::edit_account).unwrap_or(Modal::None),
@@ -79,6 +88,12 @@ impl Shots {
                     f.note = "Café".into();
                     f.focus = false;
                 }
+            }
+            // FZ_NOMINAS=ruta1;ruta2: «nominas:importar» abre la revisión y
+            // «nominas:guardar» además la guarda con Ctrl+Enter.
+            if opt == "importar" || opt == "guardar" {
+                let paths: Vec<std::path::PathBuf> = std::env::var("FZ_NOMINAS").unwrap_or_default().split(';').filter(|s| !s.is_empty()).map(std::path::PathBuf::from).collect();
+                super::views::nominas::import_files(ws, paths);
             }
             if opt == "pdf" {
                 let out = self.dir.join("informe.pdf");
@@ -95,6 +110,22 @@ impl Shots {
     /// Guion de teclado («mes:teclado»): Ctrl+N, «3,20», Tab, concepto, Tab,
     /// «oci», Enter, Ctrl+Enter. Se inyecta al principio del frame, antes que los widgets.
     pub fn inject(&mut self, ctx: &egui::Context, ws: &mut Workspace) {
+        if self.current() == Some("nominas:guardar") {
+            let f = self.script_frame;
+            self.script_frame += 1;
+            if f == 6 {
+                self.pending_mods = egui::Modifiers::COMMAND;
+                self.pending.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+                ctx.request_repaint();
+            }
+            if f == 12 {
+                eprintln!("nóminas guardadas: {}", ws.core.payslips().len());
+            }
+            if f < 14 {
+                self.wait = 1;
+            }
+            return;
+        }
         if self.current() != Some("mes:teclado") {
             return;
         }
@@ -233,7 +264,7 @@ impl Shots {
                 }),
                 6 => {
                     let inv = core.portfolio().items.into_iter().next().expect("hay una inversión");
-                    Modal::Ops(OpsForm { inv_id: inv.id, name: inv.name, ty: 0, units: "0,5".into(), amount: "50".into(), date: crate::util::today_str(), error: String::new() })
+                    Modal::Ops(OpsForm { inv_id: inv.id, name: inv.name, ty: 0, units: "0,5".into(), amount: "50".into(), date: crate::util::today_str(), error: String::new(), broker_units: String::new(), broker_value: String::new() })
                 }
                 7 => Modal::Goal(GoalForm { id: None, name: "Objetivo de prueba".into(), icon: "🎯".into(), target: "1000".into(), deadline: "2027-06-30".into(), error: String::new() }),
                 8 => {
@@ -332,7 +363,7 @@ impl Shots {
     /// Clic de ratón real en FZ_CLICK=x,y («mes:clic»): mueve, pulsa, suelta y
     /// dice qué diálogo se abrió.
     pub fn click(&mut self, ws: &Workspace, ctx: &egui::Context) {
-        if self.current() != Some("mes:clic") {
+        if !self.is_click_step() {
             return;
         }
         // FZ_CLICK=x,y[;x,y…]: varios clics seguidos (p. ej. borrar y confirmar).
@@ -370,7 +401,7 @@ impl Shots {
                             super::forms::Modal::Confirm { title, .. } => format!("confirmación: «{title}»"),
                             _ => "otro diálogo".to_string(),
                         };
-                        eprintln!("clic {} en ({},{}) → {what} · movimientos: {}", i + 1, pos.x, pos.y, total());
+                        eprintln!("clic {} en ({},{}) → {what} · movimientos: {} · meses sin trabajo: {:?} · avisos: {}", i + 1, pos.x, pos.y, total(), ws.core.payroll_ignored_months(), ws.core.payroll_alerts(&ws.core.payslips(), &crate::util::today_str()).len());
                     }
                     _ => {}
                 }

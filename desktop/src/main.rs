@@ -5,6 +5,7 @@ mod db;
 mod demo;
 mod hello;
 mod ledger;
+mod nomina;
 mod store;
 mod ui;
 mod util;
@@ -52,6 +53,29 @@ fn dump(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Solo en depuración: lee una nómina en PDF y muestra lo extraído.
+    #[cfg(debug_assertions)]
+    if args.first().map(String::as_str) == Some("--nomina") {
+        for p in &args[1..] {
+            match nomina::pdf::read(std::path::Path::new(p)) {
+                Ok(page) => {
+                    if std::env::var("FZ_CELDAS").is_ok() {
+                        for r in &page.rows {
+                            println!("{}", r.iter().map(|c| format!("{} @{:.0}", c.text, c.x0)).collect::<Vec<_>>().join(" | "));
+                        }
+                    }
+                    for r in nomina::read_all(page, &[]) {
+                        println!("== {p} (formato: {})
+{:#?}
+avisos: {:?}
+faltan: {:?}", if r.source.is_empty() { "desconocido" } else { &r.source }, r.draft, r.draft.checks(), r.draft.missing());
+                    }
+                }
+                Err(e) => println!("== {p}: {e}"),
+            }
+        }
+        return;
+    }
     if args.first().map(String::as_str) == Some("--demo") {
         // Base de demostración con datos ficticios, importable al crear el archivo.
         let path = std::path::PathBuf::from(args.get(1).cloned().unwrap_or_else(|| "finanzillo-demo.db".into()));

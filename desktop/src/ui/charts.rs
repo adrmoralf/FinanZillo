@@ -596,3 +596,58 @@ pub fn donut(ui: &mut Ui, slices: &[Slice], size: f32, center: (&str, &str), foc
     let clicked = if resp.clicked() { hovered } else { None };
     (hovered, clicked)
 }
+
+/// Barras apiladas (una por elemento): cada barra suma sus tramos, de abajo
+/// arriba. Al pasar el ratón se resalta y muestra `tips[i]`; devuelve la
+/// barra pulsada.
+pub fn stacked_bars(ui: &mut Ui, labels: &[String], stacks: &[Vec<(Color32, i64)>], tips: &[String], height: f32, privacy: bool) -> Option<usize> {
+    let pal = p();
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let n = stacks.len();
+    if n == 0 {
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Sin nóminas este año", theme::ui_font(13.0), pal.muted);
+        return None;
+    }
+    let painter = ui.painter_at(rect);
+    let max = stacks.iter().map(|s| s.iter().map(|x| x.1.max(0)).sum::<i64>()).max().unwrap_or(0).max(1) as f32;
+    let left = 56.0;
+    let plot = Rect::from_min_max(pos2(rect.left() + left, rect.top() + 6.0), pos2(rect.right(), rect.bottom() - 20.0));
+    // Rejilla con 3 marcas.
+    let step = nice_step(max / 100.0, 3.0) * 100.0;
+    let mut v = 0.0;
+    while v <= max * 1.001 {
+        let y = plot.bottom() - plot.height() * v / max;
+        painter.hline(plot.x_range(), y, Stroke::new(1.0, pal.line));
+        let label = if privacy { "•••".to_string() } else { util::fmt_num(v as i64).split(',').next().unwrap_or("").to_string() };
+        painter.text(pos2(plot.left() - 8.0, y), Align2::RIGHT_CENTER, label, theme::mono(10.5), pal.muted);
+        v += step.max(1.0);
+    }
+    let slot = plot.width() / n as f32;
+    let bar_w = (slot * 0.62).min(44.0);
+    let hovered = resp.hover_pos().filter(|p| plot.x_range().contains(p.x)).map(|p| (((p.x - plot.left()) / slot) as usize).min(n - 1));
+    for (i, s) in stacks.iter().enumerate() {
+        let cx = plot.left() + slot * (i as f32 + 0.5);
+        let mut y = plot.bottom();
+        let dim = hovered.is_some() && hovered != Some(i);
+        for (c, val) in s {
+            let h = plot.height() * (*val).max(0) as f32 / max;
+            if h <= 0.0 {
+                continue;
+            }
+            let r = Rect::from_min_max(pos2(cx - bar_w / 2.0, y - h), pos2(cx + bar_w / 2.0, y));
+            painter.rect_filled(r, CornerRadius::ZERO, if dim { c.gamma_multiply(0.4) } else { *c });
+            y -= h;
+        }
+        if let Some(l) = labels.get(i) {
+            painter.text(pos2(cx, plot.bottom() + 4.0), Align2::CENTER_TOP, l, theme::mono(10.5), if hovered == Some(i) { pal.ink } else { pal.muted });
+        }
+    }
+    if let Some(i) = hovered {
+        if let Some(t) = tips.get(i) {
+            resp.clone().on_hover_text_at_pointer(if privacy { "•••".to_string() } else { t.clone() });
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() { hovered } else { None }
+}

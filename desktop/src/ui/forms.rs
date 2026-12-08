@@ -93,6 +93,9 @@ pub struct OpsForm {
     pub amount: String,
     pub date: String,
     pub error: String,
+    /// Cuadrar con el bróker: participaciones o valor actual que muestra.
+    pub broker_units: String,
+    pub broker_value: String,
 }
 
 pub struct GoalForm {
@@ -142,6 +145,7 @@ pub enum Confirm {
     DeleteRecurring(i64),
     DeleteInvestment(i64),
     DeleteGoal(i64),
+    DeletePayslip(i64),
     ReimportWeb(std::path::PathBuf),
 }
 
@@ -160,6 +164,10 @@ pub enum Modal {
     Csv(CsvForm),
     /// Ficha de una categoría: serie de 12 meses y movimientos del mes.
     CategoryDetail { id: i64, month: String },
+    /// Importar y revisar nóminas (o editar una).
+    PayrollImport(Box<super::views::nominas::ImportState>),
+    /// Ficha de una nómina.
+    Payslip { id: i64 },
     Confirm { title: String, body: String, button: String, action: Confirm },
 }
 
@@ -434,7 +442,10 @@ pub fn show(ws: &mut Workspace, ctx: &egui::Context) {
     // (para soltar el foco) y el diálogo no se cerraba.
     let esc = ctx.input(|i| i.key_pressed(Key::Escape));
     let width = match &modal {
-        Modal::Csv(_) | Modal::CategoryDetail { .. } => 760.0,
+        Modal::Csv(_) | Modal::CategoryDetail { .. } | Modal::Payslip { .. } => 760.0,
+        Modal::PayrollImport(st) => {
+            if st.multi() { 1000.0 } else { 760.0 }
+        }
         Modal::Confirm { .. } => 420.0,
         _ => 520.0,
     };
@@ -479,6 +490,17 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 };
                 ui.label(RichText::new(t).font(theme::wide(18.0)).color(pal.ink));
             });
+            // Ingreso de una nómina importada: acceso a su ficha.
+            if let Some(pid) = f.id.and_then(|id| ws.core.payslip_by_tx(id)) {
+                ui.vertical_centered(|ui| {
+                    if w::button(ui, Some(ic::FILE_TEXT), "Ver nómina", Kind::Ghost).clicked() {
+                        ws.modal = Modal::Payslip { id: pid };
+                    }
+                });
+                if !matches!(ws.modal, Modal::None) {
+                    return false;
+                }
+            }
             ui.add_space(12.0);
             if f.id.is_none() && !editing_transfer {
                 w::segmented_fill(ui, &mut f.kind, &["Gasto", "Ingreso", "Transferencia"], full);
@@ -1092,10 +1114,19 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 for op in rep.ops.iter().rev() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(util::date_label(&op.date)).font(theme::mono(12.0)).color(pal.muted));
-                        let col = if op.ty == "compra" { pal.ink } else { pal.positive };
+                        let col = match op.ty.as_str() {
+                            "compra" => pal.ink,
+                            "ajuste" => pal.muted,
+                            _ => pal.positive,
+                        };
                         ui.label(RichText::new(util::cap(&op.ty)).color(col));
-                        ui.label(RichText::new(format!("{} ud", op.units)).font(theme::mono(12.5)));
-                        ui.label(RichText::new(util::eur(op.amount_cents)).font(theme::mono(12.5)));
+                        if op.ty == "ajuste" {
+                            ui.label(RichText::new(format!("{:+} ud", (op.units * 1e6).round() / 1e6).replace('.', ",")).font(theme::mono(12.5)));
+                            ui.label(RichText::new("cuadre con el bróker").font(theme::ui_font(12.0)).color(pal.muted));
+                        } else {
+                            ui.label(RichText::new(format!("{} ud", ((op.units * 1e6).round() / 1e6).to_string().replace('.', ","))).font(theme::mono(12.5)));
+                            ui.label(RichText::new(util::eur(op.amount_cents)).font(theme::mono(12.5)));
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if w::icon_button(ui, ic::TRASH, "Borrar operación").clicked() {
                                 let r = ws.core.delete_op(op.id);
@@ -1108,12 +1139,52 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
             ui.label(
                 RichText::new(format!(
                     "Posición: {} ud · coste {} · ganancia realizada {}",
-                    (rep.units * 1e6).round() / 1e6,
+                    ((rep.units * 1e6).round() / 1e6).to_string().replace('.', ","),
                     util::eur(rep.cost_cents),
                     util::eur_signed(rep.realized_gain_cents)
                 ))
                 .font(theme::mono(12.0))
                 .color(pal.ink2),
+            );
+            ui.add_space(8.0);
+            w::hline(ui);
+            // Cuadrar con el bróker: si sus participaciones no coinciden
+            // (redondeos, dividendos reinvertidos, fracciones…).
+            field(ui, "Cuadrar con tu bróker");
+            let price = ws.cache.portfolio.items.iter().find(|i| i.id == f.inv_id).and_then(|i| i.price_eur);
+            ui.horizontal(|ui| {
+                w::mono_field(ui, &mut f.broker_units, "unidades", 120.0);
+                ui.label(RichText::new("o").color(pal.muted));
+                w::mono_field(ui, &mut f.broker_value, "valor actual €", 130.0);
+                let target = match (f.broker_units.trim().replace(',', ".").parse::<f64>().ok().filter(|u| *u >= 0.0), util::eval_amount_cents(&f.broker_value), price) {
+                    (Some(u), _, _) => Some(u),
+                    (None, Some(v), Some(p)) if p > 0.0 => Some(v as f64 / 100.0 / p),
+                    _ => None,
+                };
+                if let Some(t) = target {
+                    ui.label(RichText::new(format!("= {} ud", format!("{:.4}", t).replace('.', ","))).font(theme::mono(12.5)).color(pal.ink2));
+                }
+                if w::button_ex(ui, Some(ic::SCALES), "Cuadrar", Kind::Secondary, false, target.is_some()).clicked() {
+                    if let Some(t) = target {
+                        match ws.core.set_units(f.inv_id, t) {
+                            Ok(0.0) => ws.toast("Ya cuadraba: no hay nada que ajustar", false),
+                            Ok(d) => {
+                                ws.toast(format!("Ajustado {:+} participaciones", (d * 1e6).round() / 1e6).replace('.', ","), false);
+                                f.broker_units.clear();
+                                f.broker_value.clear();
+                            }
+                            Err(e) => f.error = e,
+                        }
+                    }
+                }
+            });
+            ui.label(
+                RichText::new(match price {
+                    Some(p) => format!("Escribe las participaciones exactas que te muestra tu bróker o el valor actual (se divide entre el precio de {} €). No cambia lo invertido.", format!("{p:.4}").replace('.', ",")),
+                    None => "Escribe las participaciones exactas que te muestra tu bróker. No cambia lo invertido.".into(),
+                })
+                .font(theme::ui_font(11.5))
+                .color(pal.muted),
             );
             ui.add_space(8.0);
             w::hline(ui);
@@ -1307,6 +1378,8 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
             }
             true
         }
+        Modal::PayrollImport(st) => super::views::nominas::import_body(ws, ui, st),
+        Modal::Payslip { id } => super::views::nominas::detail_body(ws, ui, *id),
         Modal::CategoryDetail { id, month } => {
             let id = *id;
             let Some(cat) = ws.cache.categories.iter().find(|c| c.id == id).cloned() else {
@@ -1502,6 +1575,7 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                             Confirm::DeleteRecurring(id) => ws.core.delete_recurring(*id),
                             Confirm::DeleteInvestment(id) => ws.core.delete_investment(*id),
                             Confirm::DeleteGoal(id) => ws.core.delete_goal(*id),
+                            Confirm::DeletePayslip(id) => ws.core.delete_payslip(*id),
                             Confirm::ReimportWeb(path) => match crate::db::import_sqlite_file(path) {
                                 Ok(conn) => {
                                     ws.core.conn = conn;

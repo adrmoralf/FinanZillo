@@ -5,6 +5,8 @@ pub mod accounts;
 pub mod analysis;
 pub mod csv;
 pub mod investments;
+pub mod payroll;
+pub mod renta;
 pub mod recurring;
 pub mod report;
 
@@ -601,6 +603,8 @@ impl Core {
     }
 
     pub fn delete_tx(&mut self, id: i64) -> R<()> {
+        // La nómina vinculada se queda, sin movimiento.
+        self.conn.execute("UPDATE payslips SET tx_id = NULL WHERE tx_id = ?", [id]).e()?;
         let n = self.conn.execute("DELETE FROM transactions WHERE id = ?", [id]).e()?;
         if n == 0 {
             return err("Movimiento no encontrado");

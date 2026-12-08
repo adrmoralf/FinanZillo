@@ -7,9 +7,11 @@ pub mod informe;
 mod inversiones;
 mod mes;
 pub mod movimientos;
+pub mod nominas;
 mod objetivos;
 mod presupuestos;
 mod recurrentes;
+mod renta;
 
 use egui::Ui;
 
@@ -21,6 +23,8 @@ pub struct ViewStates {
     pub anual_year: Option<i32>,
     pub informe_month: Option<String>,
     pub ajustes: ajustes::AjustesState,
+    pub nominas: nominas::NominasState,
+    pub renta: renta::RentaState,
 }
 
 pub fn show(ws: &mut Workspace, ui: &mut Ui) {
@@ -30,6 +34,8 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
         View::Cuentas => cuentas::show(ws, ui),
         View::Presupuestos => presupuestos::show(ws, ui),
         View::Recurrentes => recurrentes::show(ws, ui),
+        View::Nominas => nominas::show(ws, ui),
+        View::Renta => renta::show(ws, ui),
         View::Inversiones => inversiones::show(ws, ui),
         View::Objetivos => objetivos::show(ws, ui),
         View::Anual => anual::show(ws, ui),

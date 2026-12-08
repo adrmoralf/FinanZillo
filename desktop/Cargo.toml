@@ -23,6 +23,8 @@ serde_json = "1"
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png"] }
 dirs = "6"
+# Leer nóminas en PDF (texto con posición), sin red y en memoria.
+pdf-extract = "0.9"
 
 # Windows Hello (desbloqueo con el PIN del ordenador).
 [target.'cfg(windows)'.dependencies]

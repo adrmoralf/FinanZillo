@@ -14,16 +14,42 @@ use crate::util;
 
 pub fn show(ws: &mut Workspace, ui: &mut Ui) {
     let pal = p();
-    // Dos columnas propias (centro y lateral), cada una con su scroll.
     let full = ui.available_rect_before_wrap();
     let side_w = 336.0;
     let gap = 28.0;
+    // Ventana estrecha: una sola columna (el lateral pasa debajo) para que
+    // nada se monte encima de nada.
+    if full.width() < SINGLE_COLUMN_BELOW {
+        super::scroll(ui, "mes_centro", |ui| {
+            center(ws, ui);
+            ui.add_space(10.0);
+            w::hline(ui);
+            ui.add_space(14.0);
+            side(ws, ui);
+        });
+        return;
+    }
+    // Dos columnas propias (centro y lateral), cada una con su scroll y
+    // recortada a su zona.
     let left = egui::Rect::from_min_max(full.min, egui::pos2(full.right() - side_w - gap, full.bottom()));
     let right = egui::Rect::from_min_max(egui::pos2(full.right() - side_w, full.top()), full.max);
     ui.painter().vline(full.right() - side_w - gap / 2.0, full.y_range(), egui::Stroke::new(1.0, pal.line));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| super::scroll(ui, "mes_centro", |ui| center(ws, ui)));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| super::scroll(ui, "mes_lado", |ui| side(ws, ui)));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
+        ui.set_clip_rect(left.intersect(ui.clip_rect()));
+        super::scroll(ui, "mes_centro", |ui| center(ws, ui))
+    });
+    ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
+        ui.set_clip_rect(right.intersect(ui.clip_rect()));
+        super::scroll(ui, "mes_lado", |ui| side(ws, ui))
+    });
 }
+
+/// Por debajo de este ancho de contenido, el Mes se muestra en una columna.
+const SINGLE_COLUMN_BELOW: f32 = 1150.0;
+/// Por debajo de este ancho, la cifra grande y sus datos se apilan.
+const STACK_BALANCE_BELOW: f32 = 820.0;
+/// Por debajo de este ancho, los dos anillos se apilan.
+const STACK_RINGS_BELOW: f32 = 760.0;
 
 fn delta_text(cur: i64, prev: i64, prev_month: &str, up_is_good: bool) -> Option<RichText> {
     if prev <= 0 || cur == 0 {
@@ -66,7 +92,9 @@ fn center(ws: &mut Workspace, ui: &mut Ui) {
     // Saldo del mes, enorme; a su lado, los cuatro datos que lo explican.
     let s = ws.cache.summary.clone();
     let bal = s.balance();
-    ui.horizontal_top(|ui| {
+    let wide = ui.available_width() >= STACK_BALANCE_BELOW;
+    let layout = if wide { Layout::left_to_right(Align::Min) } else { Layout::top_down(Align::Min) };
+    ui.with_layout(layout, |ui| {
         ui.vertical(|ui| {
             ui.label(w::caps("Saldo del mes"));
             let sign = if bal > 0 { "+" } else if bal < 0 { "−" } else { "" };
@@ -83,7 +111,7 @@ fn center(ws: &mut Workspace, ui: &mut Ui) {
             }
             ui.label(job);
         });
-        ui.add_space(40.0);
+        ui.add_space(if wide { 40.0 } else { 10.0 });
         ui.vertical(|ui| {
             ui.add_space(4.0);
             egui::Grid::new("mes_kv").num_columns(2).spacing([40.0, 14.0]).show(ui, |ui| {
@@ -196,17 +224,30 @@ fn category_rings(ws: &mut Workspace, ui: &mut Ui) {
     w::hline(ui);
     ui.add_space(10.0);
     let gap = 28.0;
-    let col_w = ((ui.available_width() - gap) / 2.0).floor();
     let mut open: Option<i64> = None;
+    let panels = [
+        ("Gastos", &s.by_category, s.gastos_cents, "gastado"),
+        ("Ingresos", &s.by_category_ingreso, s.ingresos_cents, "ingresado"),
+    ];
+    // Estrecho: uno debajo del otro.
+    if ui.available_width() < STACK_RINGS_BELOW {
+        for (i, (title, cats, total, word)) in panels.into_iter().enumerate() {
+            if i == 1 {
+                ui.add_space(18.0);
+            }
+            if let Some(id) = ring_panel(ui, title, cats, total, word, privacy) {
+                open = Some(id);
+            }
+        }
+        if let Some(id) = open {
+            ws.modal = Modal::CategoryDetail { id, month: ws.month.clone() };
+        }
+        return;
+    }
+    let col_w = ((ui.available_width() - gap) / 2.0).floor();
     ui.horizontal_top(|ui| {
         let sp = ui.spacing().item_spacing.x;
-        for (i, (title, cats, total, word)) in [
-            ("Gastos", &s.by_category, s.gastos_cents, "gastado"),
-            ("Ingresos", &s.by_category_ingreso, s.ingresos_cents, "ingresado"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, (title, cats, total, word)) in panels.into_iter().enumerate() {
             if i == 1 {
                 ui.add_space(gap - sp);
             }

@@ -24,6 +24,8 @@ pub enum View {
     Cuentas,
     Presupuestos,
     Recurrentes,
+    Nominas,
+    Renta,
     Inversiones,
     Objetivos,
     Anual,
@@ -31,12 +33,14 @@ pub enum View {
     Ajustes,
 }
 
-pub const NAV: [(View, &str, &str); 10] = [
+pub const NAV: [(View, &str, &str); 12] = [
     (View::Mes, "Mes", ic::CALENDAR_BLANK),
     (View::Movimientos, "Movimientos", ic::LIST_BULLETS),
     (View::Cuentas, "Cuentas", ic::BANK),
     (View::Presupuestos, "Presupuestos", ic::CHART_PIE_SLICE),
     (View::Recurrentes, "Recurrentes", ic::REPEAT),
+    (View::Nominas, "Nóminas", ic::MONEY),
+    (View::Renta, "Renta", ic::SCALES),
     (View::Inversiones, "Inversiones", ic::CHART_LINE_UP),
     (View::Objetivos, "Objetivos", ic::TARGET),
     (View::Anual, "Año", ic::CALENDAR),
@@ -347,15 +351,7 @@ impl Workspace {
                 let rect = ui.max_rect();
                 ui.painter().vline(rect.right() + 12.0, rect.y_range().expand(40.0), Stroke::new(1.0, pal.line));
                 ui.label(RichText::new("FinanZillo").font(theme::display(19.0)).color(pal.ink));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    for c in ["#898781", "#2a78d6", "#eda100", "#e34948"] {
-                        w::color_strip(ui, theme::cat_color(c), vec2(22.0, 6.0));
-                    }
-                    w::color_strip(ui, pal.ink, vec2(22.0, 6.0));
-                });
-                ui.add_space(6.0);
+                ui.add_space(2.0);
                 let (y, m) = util::month_parts(&self.month);
                 ui.label(RichText::new(format!("FZ {y}·{m:02}")).font(theme::mono(11.0)).color(pal.muted).extra_letter_spacing(1.5));
                 ui.add_space(22.0);
