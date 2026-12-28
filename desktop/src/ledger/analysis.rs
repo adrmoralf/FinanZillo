@@ -171,8 +171,11 @@ pub struct YearView {
     pub months: Vec<MonthTotals>,
     pub ingresos_cents: i64,
     pub gastos_cents: i64,
+    /// El año anterior, para comparar: entero, o hasta el mismo día si este
+    /// año aún no ha terminado (`prev_partial`).
     pub prev_ingresos_cents: i64,
     pub prev_gastos_cents: i64,
+    pub prev_partial: bool,
     pub by_category: Vec<CatTotal>,
 }
 
@@ -376,13 +379,25 @@ impl Core {
                 .collect()
         };
         let months = per_month(year);
-        let prev = per_month(year - 1);
+        let today = util::today();
+        let prev_partial = year == today.year();
+        let until = if prev_partial { format!("{}-{}", year - 1, today.format("%m-%d")) } else { format!("{}-12-31", year - 1) };
+        let (prev_ing, prev_gas) = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(CASE WHEN type = 'ingreso' THEN amount_cents END), 0), COALESCE(SUM(CASE WHEN type = 'gasto' THEN amount_cents END), 0)
+                 FROM transactions WHERE date BETWEEN ? AND ?",
+                params![format!("{}-01-01", year - 1), until],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
         YearView {
             year,
             ingresos_cents: months.iter().map(|m| m.ingresos_cents).sum(),
             gastos_cents: months.iter().map(|m| m.gastos_cents).sum(),
-            prev_ingresos_cents: prev.iter().map(|m| m.ingresos_cents).sum(),
-            prev_gastos_cents: prev.iter().map(|m| m.gastos_cents).sum(),
+            prev_ingresos_cents: prev_ing,
+            prev_gastos_cents: prev_gas,
+            prev_partial,
             by_category: self.by_category(&year.to_string(), "gasto", true),
             months,
         }
@@ -393,13 +408,53 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::super::{TxInput, test_core};
-    use super::*;
+    use crate::util;
+
+    /// Un presupuesto nuevo no aparece en los meses de antes; uno que ya
+    /// existía se sigue viendo con lo que valía entonces.
+    #[test]
+    fn presupuestos_de_cada_mes() {
+        let mut c = test_core();
+        let ocio = c.resolve_category("Ocio", "gasto").unwrap();
+        let now = util::current_month();
+        let old = util::add_months(&now, -3);
+        c.save_category(Some(ocio), "Ocio", "gasto", "🎬", "#4a3aa7", 15000, false).unwrap();
+        assert_eq!(c.budget_for_month(ocio, &now, 0), 15000);
+        assert!(c.summary(&old).budgets.is_empty());
+        // Presupuesto de una versión que no llevaba historial: al cambiarlo se conserva el de antes.
+        c.conn.execute("DELETE FROM budget_history", []).unwrap();
+        c.save_category(Some(ocio), "Ocio", "gasto", "🎬", "#4a3aa7", 20000, false).unwrap();
+        assert_eq!((c.budget_for_month(ocio, &old, 0), c.budget_for_month(ocio, &now, 0)), (15000, 20000));
+        c.set_global_budget(100000).unwrap();
+        assert_eq!((c.budget_for_month(0, &old, 1), c.budget_for_month(0, &now, 1)), (0, 100000));
+    }
+
+    /// El año en curso se compara con el mismo tramo del anterior.
+    #[test]
+    fn anio_en_curso_contra_el_mismo_periodo() {
+        let mut c = test_core();
+        let today = util::today();
+        let y: i32 = util::month_parts(&util::current_month()).0;
+        let mut add = |cents: i64, date: String| {
+            c.create_tx(&TxInput { ty: "gasto".into(), amount_cents: cents, date, ..Default::default() }).unwrap();
+        };
+        add(1000, format!("{}-01-01", y - 1));
+        add(5000, format!("{}-12-31", y - 1));
+        add(700, format!("{}-12-31", y - 2));
+        let v = c.year_view(y);
+        assert!(v.prev_partial);
+        let last_day = today.format("%m-%d").to_string() == "12-31";
+        assert_eq!(v.prev_gastos_cents, if last_day { 6000 } else { 1000 });
+        let v = c.year_view(y - 1);
+        assert_eq!((v.prev_partial, v.prev_gastos_cents), (false, 700));
+    }
 
     #[test]
     fn resumen_y_presupuesto() {
         let mut c = test_core();
         let ocio = c.resolve_category("Ocio", "gasto").unwrap();
         c.save_category(Some(ocio), "Ocio", "gasto", "🎬", "#4a3aa7", 15000, false).unwrap();
+        c.conn.execute("UPDATE budget_history SET month = '2026-11'", []).unwrap();
         for (amt, d) in [(10000, "2026-11-02"), (6800, "2026-11-20")] {
             c.create_tx(&TxInput { ty: "gasto".into(), amount_cents: amt, category_id: Some(ocio), date: d.into(), ..Default::default() })
                 .unwrap();

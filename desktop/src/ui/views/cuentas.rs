@@ -61,6 +61,9 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                         if a.apy > 0.0 {
                             sub.push_str(&format!(" · {} % TAE · +{} este mes", util::fmt_apy(a.apy), w::hide(util::eur(a.interest_cents), privacy)));
                         }
+                        if a.future_cents != 0 {
+                            sub.push_str(&format!(" · {} con fecha futura, aún sin contar", w::hide(util::eur_signed(a.future_cents), privacy)));
+                        }
                         ui.label(RichText::new(sub).font(theme::mono(11.0)).color(pal.muted));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -90,7 +93,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                 });
             });
             if resp.clicked() {
-                ws.modal = Modal::edit_account(a);
+                ws.modal = Modal::edit_account(&ws.core, a);
             }
         }
         if let Some(v) = order {

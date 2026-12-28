@@ -2,6 +2,7 @@
 //! FZ_TEST_PASSWORD  contraseña de prueba (abre o crea el archivo)
 //! FZ_SHOTS          lista: inicio,mes,movimientos,…,mes:claro,mes:nuevo
 //! FZ_SHOT_DIR       carpeta de salida de los PNG
+//! FZ_OCULTO         capturas con los importes ocultos
 
 use super::forms::Modal;
 use super::workspace::{View, Workspace};
@@ -70,15 +71,46 @@ impl Shots {
                 ws.view = v;
             }
             ws.dark = opt != "claro";
+            // FZ_OCULTO=1: con los importes ocultos.
+            ws.privacy = std::env::var("FZ_OCULTO").is_ok();
             ws.modal = match opt {
                 "nuevo" | "apunte" => Modal::new_tx(&ws.core),
                 "transferencia" => Modal::new_transfer(),
-                "ops" => ws.core.portfolio().items.into_iter().next().map(|inv| Modal::Ops(super::forms::OpsForm { inv_id: inv.id, name: inv.name, ty: 0, units: String::new(), amount: String::new(), date: crate::util::today_str(), error: String::new(), broker_units: String::new(), broker_value: "802,39".into() })).unwrap_or(Modal::None),
+                "ops" => ws.core.portfolio().items.into_iter().next().map(|inv| Modal::Ops(super::forms::OpsForm { inv_id: inv.id, name: inv.name, ty: 0, units: String::new(), amount: String::new(), date: crate::util::today_str(), error: String::new(), broker_units: String::new(), broker_value: "1250,00".into() })).unwrap_or(Modal::None),
                 "ficha-nomina" => ws.core.payslips().last().map(|p| Modal::Payslip { id: p.id }).unwrap_or(Modal::None),
                 "editar" => ws.core.recent(1).first().map(Modal::edit_tx).unwrap_or(Modal::None),
                 // La categoría con más gasto del mes (con datos que enseñar).
                 "ficha" => ws.core.summary(&ws.month).by_category.iter().find_map(|c| c.id).map(|id| Modal::CategoryDetail { id, month: ws.month.clone() }).unwrap_or(Modal::None),
-                "cuenta" => ws.cache.accounts.iter().find(|a| a.apy > 0.0).or(ws.cache.accounts.first()).map(Modal::edit_account).unwrap_or(Modal::None),
+                // Remunerada con un cambio de TAE a medio escribir.
+                "cambio-tae" => {
+                    let mut m = ws.cache.accounts.iter().find(|a| a.apy > 0.0).map(|a| Modal::edit_account(&ws.core, a)).unwrap_or(Modal::None);
+                    if let Modal::Account(f) = &mut m {
+                        f.apy = "3,51".into();
+                    }
+                    m
+                }
+                // Cuenta con movimientos a la que se le escribe un saldo inicial de hoy.
+                "cuenta-aviso" => {
+                    let mut m = ws.cache.accounts.iter().find(|a| ws.core.first_movement(&a.name).is_some()).map(|a| Modal::edit_account(&ws.core, a)).unwrap_or(Modal::None);
+                    if let Modal::Account(f) = &mut m {
+                        f.opening = "1000".into();
+                        f.date = crate::util::today_str();
+                    }
+                    m
+                }
+                "venta" => ws.core.portfolio().items.into_iter().next().map(|inv| Modal::Ops(super::forms::OpsForm { inv_id: inv.id, name: inv.name, ty: 1, units: String::new(), amount: String::new(), date: crate::util::today_str(), error: String::new(), broker_units: String::new(), broker_value: String::new() })).unwrap_or(Modal::None),
+                // Recurrente nuevo igual que el primer gasto del mes (ya pagado).
+                "nuevo-recurrente" => {
+                    let t = ws.core.recent(50).into_iter().find(|t| t.ty == "gasto").expect("hay gastos");
+                    Modal::Recurring(super::forms::RecurringForm { id: None, active: true, kind: 0, amount: crate::util::fmt_num(t.amount_cents), note: t.note, cat: t.category_id, account: t.account, from: String::new(), to: String::new(), inv: None, day: "1".into(), error: String::new() })
+                }
+                "csv" => {
+                    let rows = crate::ledger::csv::parse(&ws.core.export_csv());
+                    let headers = rows[0].clone();
+                    let map = crate::ledger::csv::Mapping::guess(&headers);
+                    Modal::Csv(super::forms::CsvForm { headers, rows: rows[1..].to_vec(), map, error: String::new() })
+                }
+                "cuenta" => ws.cache.accounts.iter().find(|a| a.apy > 0.0).or(ws.cache.accounts.first()).map(|a| Modal::edit_account(&ws.core, a)).unwrap_or(Modal::None),
                 _ => Modal::None,
             };
             ws.toasts.clear();
@@ -234,7 +266,7 @@ impl Shots {
                 }
                 2 => {
                     let a = core.accounts().into_iter().find(|a| a.name == "Efectivo").expect("cuenta Efectivo");
-                    let mut m = Modal::edit_account(&a);
+                    let mut m = Modal::edit_account(core, &a);
                     if let Modal::Account(f) = &mut m {
                         f.apy = "2,5".into();
                     }

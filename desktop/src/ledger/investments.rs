@@ -1,4 +1,8 @@
-//! Inversiones: posiciones, operaciones (coste medio) y precios.
+//! Inversiones: posiciones, operaciones y precios.
+//!
+//! La posición se lleva con coste medio, como los brókers; para la renta, cada
+//! venta usa el coste de las participaciones más antiguas (FIFO), que es lo
+//! que pide Hacienda. Vender todo deja la posición cerrada, con su historial.
 //!
 //! La red nunca se toca desde el hilo de la interfaz: `fetch_prices` y
 //! `search_symbols` son funciones puras de red que la UI lanza en un hilo, y
@@ -27,11 +31,19 @@ pub struct Investment {
     pub price_fetched_at: Option<String>,
     /// Bolsa y hora de la cotización.
     pub price_source: Option<String>,
+    /// None si aún no hay precio.
     pub value_cents: Option<i64>,
     pub history: Vec<(String, f64)>,
+    /// Ganancia de las ventas (solo se calcula en las cerradas).
+    pub realized_cents: i64,
 }
 
 impl Investment {
+    /// Vendida entera: solo queda su historial.
+    pub fn closed(&self) -> bool {
+        self.units <= 0.0 && self.cost_cents == 0
+    }
+
     pub fn gain_cents(&self) -> Option<i64> {
         self.value_cents.map(|v| v - self.cost_cents)
     }
@@ -40,8 +52,11 @@ impl Investment {
 #[derive(Clone, Debug, Default)]
 pub struct Portfolio {
     pub items: Vec<Investment>,
+    /// Lo que no tiene precio cuenta por lo invertido, no como cero.
     pub value_cents: i64,
     pub cost_cents: i64,
+    /// Posiciones abiertas sin precio.
+    pub unpriced: usize,
 }
 
 impl Portfolio {
@@ -59,12 +74,83 @@ pub struct Op {
     pub date: String,
 }
 
+/// Venta con la ganancia que se declara: salen primero las participaciones más
+/// antiguas (FIFO, art. 37.2 de la LIRPF).
+#[derive(Clone, Debug)]
+pub struct Sale {
+    pub date: String,
+    pub gain_cents: i64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct OpsReplay {
     pub ops: Vec<Op>,
     pub units: f64,
     pub cost_cents: i64,
+    /// Ganancia de las ventas a coste medio (cuadra con la posición).
     pub realized_gain_cents: i64,
+    pub sales: Vec<Sale>,
+}
+
+/// Margen al comparar participaciones (se guardan con 9 decimales).
+const EPS: f64 = 1e-9;
+
+/// Lotes de compra para FIFO: (unidades, coste en céntimos).
+#[derive(Default)]
+struct Lots {
+    lots: Vec<(f64, f64)>,
+    /// Coste apuntado cuando no había participaciones.
+    pending: f64,
+}
+
+impl Lots {
+    fn buy(&mut self, units: f64, cost: f64) {
+        self.lots.push((units, cost + std::mem::take(&mut self.pending)));
+    }
+
+    /// Un ajuste reparte unidades y coste entre los lotes, en proporción.
+    fn adjust(&mut self, units: f64, mut cost: f64) {
+        let total: f64 = self.lots.iter().map(|l| l.0).sum();
+        if units != 0.0 {
+            if total > EPS && total + units > EPS {
+                let k = (total + units) / total;
+                self.lots.iter_mut().for_each(|l| l.0 *= k);
+            } else if total <= EPS && units > 0.0 {
+                self.buy(units, std::mem::take(&mut cost));
+            } else {
+                self.pending += self.lots.drain(..).map(|l| l.1).sum::<f64>();
+            }
+        }
+        if cost != 0.0 {
+            let (u, c) = self.lots.iter().fold((0.0, 0.0), |a, l| (a.0 + l.0, a.1 + l.1));
+            if self.lots.is_empty() {
+                self.pending += cost;
+            } else if c > 0.0 {
+                self.lots.iter_mut().for_each(|l| l.1 *= (c + cost) / c);
+            } else {
+                self.lots.iter_mut().for_each(|l| l.1 += cost * l.0 / u);
+            }
+        }
+    }
+
+    /// Saca `units` de los lotes más antiguos y devuelve lo que costaron.
+    fn sell(&mut self, mut units: f64) -> f64 {
+        let mut cost = 0.0;
+        while units > EPS && !self.lots.is_empty() {
+            let (u, c) = self.lots[0];
+            if units >= u - EPS {
+                cost += c;
+                units -= u;
+                self.lots.remove(0);
+            } else {
+                let part = c * units / u;
+                cost += part;
+                self.lots[0] = (u - units, c - part);
+                units = 0.0;
+            }
+        }
+        cost
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -279,8 +365,14 @@ impl Core {
             .unwrap_or_default();
         let from = util::fmt_date(util::today() - chrono::Duration::days(31));
         let mut items = Vec::new();
-        let (mut value, mut cost) = (0, 0);
+        let (mut value, mut cost, mut unpriced) = (0, 0, 0);
         for mut inv in rows {
+            if inv.closed() {
+                inv.realized_cents = self.replay_ops(inv.id).map(|r| r.realized_gain_cents).unwrap_or(0);
+                inv.value_cents = Some(0);
+                items.push(inv);
+                continue;
+            }
             if inv.provider == "manual" {
                 inv.price_eur = inv.manual_price;
             } else {
@@ -303,11 +395,13 @@ impl Core {
                 .prepare("SELECT date, price FROM investment_prices WHERE investment_id = ? AND date >= ? ORDER BY date")
                 .and_then(|mut st| st.query_map(params![inv.id, from], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()))
                 .unwrap_or_default();
-            value += inv.value_cents.unwrap_or(0);
+            value += inv.value_cents.unwrap_or(inv.cost_cents);
+            unpriced += inv.value_cents.is_none() as usize;
             cost += inv.cost_cents;
             items.push(inv);
         }
-        Portfolio { items, value_cents: value, cost_cents: cost }
+        items.sort_by_key(Investment::closed);
+        Portfolio { items, value_cents: value, cost_cents: cost, unpriced }
     }
 
     /// Lo que hay que pedir a la red (posiciones no manuales).
@@ -315,7 +409,7 @@ impl Core {
         self.portfolio()
             .items
             .into_iter()
-            .filter(|i| i.provider != "manual" && !i.symbol.is_empty())
+            .filter(|i| i.provider != "manual" && !i.symbol.is_empty() && !i.closed())
             .map(|i| (i.provider, i.symbol))
             .collect()
     }
@@ -324,6 +418,7 @@ impl Core {
     pub fn prices_stale(&self) -> bool {
         self.portfolio().items.iter().any(|i| {
             i.provider != "manual"
+                && !i.closed()
                 && i.price_fetched_at.as_deref().is_none_or(|at| {
                     chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S")
                         .map(|t| (chrono::Local::now().naive_local() - t).num_minutes() >= 15)
@@ -332,7 +427,8 @@ impl Core {
         })
     }
 
-    /// Guarda precios descargados, la foto diaria de cada posición y la del patrimonio.
+    /// Guarda precios descargados, la foto diaria de cada posición y la del
+    /// patrimonio. Sin nada que descargar, vale para la foto de las manuales.
     pub fn store_prices(&mut self, results: &[PriceResult]) -> Vec<String> {
         let mut errors = Vec::new();
         for r in results {
@@ -349,23 +445,32 @@ impl Core {
         }
         let pf = self.portfolio();
         let today = util::today_str();
+        let mut changed = results.iter().filter(|r| r.price.is_ok()).count();
         for i in &pf.items {
             if let Some(p) = i.price_eur {
-                let _ = self.conn.execute(
-                    "INSERT INTO investment_prices (investment_id, date, price) VALUES (?, ?, ?)
-                     ON CONFLICT(investment_id, date) DO UPDATE SET price = excluded.price",
-                    params![i.id, today, p],
-                );
+                changed += self
+                    .conn
+                    .execute(
+                        "INSERT INTO investment_prices (investment_id, date, price) VALUES (?, ?, ?)
+                         ON CONFLICT(investment_id, date) DO UPDATE SET price = excluded.price WHERE price <> excluded.price",
+                        params![i.id, today, p],
+                    )
+                    .unwrap_or(0);
             }
         }
         if !pf.items.is_empty() && pf.items.iter().all(|i| i.value_cents.is_some()) {
-            let _ = self.conn.execute(
-                "INSERT INTO networth_snapshots (date, investments_cents) VALUES (?, ?)
-                 ON CONFLICT(date) DO UPDATE SET investments_cents = excluded.investments_cents",
-                params![today, pf.value_cents],
-            );
+            changed += self
+                .conn
+                .execute(
+                    "INSERT INTO networth_snapshots (date, investments_cents) VALUES (?, ?)
+                     ON CONFLICT(date) DO UPDATE SET investments_cents = excluded.investments_cents WHERE investments_cents <> excluded.investments_cents",
+                    params![today, pf.value_cents],
+                )
+                .unwrap_or(0);
         }
-        self.touch();
+        if changed > 0 {
+            self.touch();
+        }
         errors
     }
 
@@ -390,7 +495,7 @@ impl Core {
         if provider != "manual" && symbol.is_empty() {
             return err("Falta el símbolo (ticker)");
         }
-        if !(units.is_finite() && units > 0.0) {
+        if !units.is_finite() || units < 0.0 || (units == 0.0 && id.is_none()) {
             return err("Unidades no válidas");
         }
         if cost_cents < 0 {
@@ -418,26 +523,22 @@ impl Core {
                 nid
             }
             Some(id) => {
-                let (old_units, old_cost): (f64, i64) = self
+                let old_units: f64 = self
                     .conn
-                    .query_row("SELECT units, cost_cents FROM investments WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_row("SELECT units FROM investments WHERE id = ?", [id], |r| r.get(0))
                     .map_err(|_| "Inversión no encontrada".to_string())?;
-                self.conn
-                    .execute(
-                        "UPDATE investments SET name = ?, provider = ?, symbol = ?, units = ?, cost_cents = ?, manual_price = ? WHERE id = ?",
-                        params![name, provider, symbol, units, cost_cents, manual_price, id],
-                    )
-                    .e()?;
-                // Editar la posición a mano reinicia el historial a un único lote.
-                if (units - old_units).abs() > 1e-12 || cost_cents != old_cost {
-                    self.conn.execute("DELETE FROM investment_ops WHERE investment_id = ?", [id]).e()?;
-                    self.conn
+                if units == 0.0 && old_units > 0.0 {
+                    return err("Para cerrar la posición, apunta la venta en «Compras y ventas»");
+                }
+                self.atomic(|core| {
+                    core.conn
                         .execute(
-                            "INSERT INTO investment_ops (investment_id, type, units, amount_cents, date) VALUES (?, 'compra', ?, ?, ?)",
-                            params![id, units, cost_cents, today],
+                            "UPDATE investments SET name = ?, provider = ?, symbol = ?, manual_price = ? WHERE id = ?",
+                            params![name, provider, symbol, manual_price, id],
                         )
                         .e()?;
-                }
+                    core.correct_position(id, units, cost_cents)
+                })?;
                 id
             }
         };
@@ -453,7 +554,72 @@ impl Core {
         Ok(())
     }
 
-    /// Recorre las operaciones con coste medio.
+    /// Una posición antigua sin operaciones: se crea la de su compra, para que
+    /// recalcular desde el historial no la deje a cero.
+    pub(super) fn ensure_ops(&mut self, inv_id: i64) -> R<()> {
+        self.conn
+            .execute(
+                "INSERT INTO investment_ops (investment_id, type, units, amount_cents, date)
+                 SELECT id, 'compra', units, cost_cents, substr(created_at, 1, 10) FROM investments
+                 WHERE id = ?1 AND units > 0 AND NOT EXISTS (SELECT 1 FROM investment_ops WHERE investment_id = ?1)",
+                [inv_id],
+            )
+            .e()?;
+        Ok(())
+    }
+
+    /// Corrige unidades y coste sin perder el historial: si solo hay la compra
+    /// inicial, se corrige esa; si no, se apunta un ajuste con la diferencia.
+    fn correct_position(&mut self, inv_id: i64, units: f64, cost_cents: i64) -> R<()> {
+        self.ensure_ops(inv_id)?;
+        let rep = self.replay_ops(inv_id)?;
+        let du = ((units - rep.units) * 1e9).round() / 1e9;
+        let dc = cost_cents - rep.cost_cents;
+        if du == 0.0 && dc == 0 {
+            return Ok(());
+        }
+        match rep.ops.as_slice() {
+            [op] if op.ty == "compra" => {
+                self.conn.execute("UPDATE investment_ops SET units = ?, amount_cents = ? WHERE id = ?", params![units, cost_cents, op.id]).e()?;
+            }
+            ops => {
+                let last = ops.last().map(|o| o.date.clone()).unwrap_or_default();
+                self.conn
+                    .execute(
+                        "INSERT INTO investment_ops (investment_id, type, units, amount_cents, date) VALUES (?, 'ajuste', ?, ?, ?)",
+                        params![inv_id, du, dc, util::today_str().max(last)],
+                    )
+                    .e()?;
+            }
+        }
+        self.sync_from_ops(inv_id)?;
+        Ok(())
+    }
+
+    /// ¿Tiene ventas? (cuentan en la renta de su año)
+    pub fn has_sales(&self, inv_id: i64) -> bool {
+        self.conn
+            .query_row("SELECT 1 FROM investment_ops WHERE investment_id = ? AND type = 'venta' LIMIT 1", [inv_id], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Precio de un día pasado: el último guardado hasta entonces.
+    pub(super) fn price_on(&self, inv_id: i64, date: &str) -> Option<f64> {
+        let past = || -> Option<f64> {
+            self.conn
+                .query_row("SELECT price FROM investment_prices WHERE investment_id = ? AND date <= ? ORDER BY date DESC LIMIT 1", params![inv_id, date], |r| r.get(0))
+                .optional()
+                .ok()
+                .flatten()
+        };
+        let p = if date >= util::today_str().as_str() { self.cached_price_eur(inv_id).or_else(past) } else { past().or_else(|| self.cached_price_eur(inv_id)) };
+        p.filter(|p| *p > 0.0)
+    }
+
+    /// Recorre las operaciones: posición a coste medio y ventas con FIFO.
     pub fn replay_ops(&self, inv_id: i64) -> R<OpsReplay> {
         let ops: Vec<Op> = self
             .conn
@@ -464,35 +630,45 @@ impl Core {
             })
             .e()?;
         let (mut units, mut cost, mut realized) = (0.0f64, 0i64, 0i64);
+        let mut lots = Lots::default();
+        let mut sales = Vec::new();
         for op in &ops {
             if op.ty == "compra" {
                 units += op.units;
                 cost += op.amount_cents;
+                lots.buy(op.units, op.amount_cents as f64);
             } else if op.ty == "ajuste" {
-                // Corrección de participaciones (cuadrar con el bróker): no cambia lo invertido.
+                // Corrección de participaciones (cuadrar con el bróker) o de lo invertido.
                 units += op.units;
-                if units < -1e-9 {
-                    return err(format!("El ajuste del {} deja las unidades en negativo", op.date));
+                cost += op.amount_cents;
+                if units < -EPS {
+                    return err(format!("El ajuste del {} deja las unidades en negativo", util::date_label(&op.date)));
                 }
+                if cost < 0 {
+                    return err(format!("El ajuste del {} deja lo invertido en negativo", util::date_label(&op.date)));
+                }
+                lots.adjust(op.units, op.amount_cents as f64);
             } else {
-                if op.units > units + 1e-9 {
-                    return err(format!("La venta del {} deja las unidades en negativo", op.date));
+                if op.units > units + EPS {
+                    return err(format!("El {} no tenías tantas unidades para vender", util::date_label(&op.date)));
                 }
-                let avg = if units > 0.0 { cost as f64 / units } else { 0.0 };
-                let out = (avg * op.units).round() as i64;
+                // Al vender todo, sale todo el coste.
+                let all = op.units >= units - EPS;
+                let out = if all { cost } else { (cost as f64 / units * op.units).round() as i64 };
                 realized += op.amount_cents - out;
-                units -= op.units;
+                units = if all { 0.0 } else { units - op.units };
                 cost -= out;
+                sales.push(Sale { date: op.date.clone(), gain_cents: op.amount_cents - lots.sell(op.units).round() as i64 });
             }
         }
         units = (units * 1e9).round() / 1e9;
-        Ok(OpsReplay { ops, units, cost_cents: cost.max(0), realized_gain_cents: realized })
+        Ok(OpsReplay { ops, units, cost_cents: cost, realized_gain_cents: realized, sales })
     }
 
-    fn sync_from_ops(&mut self, inv_id: i64) -> R<OpsReplay> {
+    pub(super) fn sync_from_ops(&mut self, inv_id: i64) -> R<OpsReplay> {
         let r = self.replay_ops(inv_id)?;
-        if r.units <= 0.0 {
-            return err("Las operaciones dejan la posición a cero: para cerrarla, borra la inversión");
+        if r.ops.is_empty() {
+            return err("Es la única operación: si no quieres la inversión, bórrala desde «Editar inversión»");
         }
         self.conn.execute("UPDATE investments SET units = ?, cost_cents = ? WHERE id = ?", params![r.units, r.cost_cents, inv_id]).e()?;
         Ok(r)
@@ -509,18 +685,19 @@ impl Core {
         if amount_cents < 0 {
             return err("Importe no válido");
         }
-        let date = if util::parse_date(date).is_some() { date.to_string() } else { util::today_str() };
-        self.conn
-            .execute(
-                "INSERT INTO investment_ops (investment_id, type, units, amount_cents, date) VALUES (?, ?, ?, ?, ?)",
-                params![inv_id, ty, units, amount_cents, date],
-            )
-            .e()?;
-        let op_id = self.conn.last_insert_rowid();
-        if let Err(e) = self.sync_from_ops(inv_id) {
-            let _ = self.conn.execute("DELETE FROM investment_ops WHERE id = ?", [op_id]);
-            return Err(e);
+        if util::parse_date(date).is_none() {
+            return err("Fecha no válida");
         }
+        self.atomic(|core| {
+            core.ensure_ops(inv_id)?;
+            core.conn
+                .execute(
+                    "INSERT INTO investment_ops (investment_id, type, units, amount_cents, date) VALUES (?, ?, ?, ?, ?)",
+                    params![inv_id, ty, units, amount_cents, date],
+                )
+                .e()?;
+            core.sync_from_ops(inv_id).map(|_| ())
+        })?;
         self.touch();
         Ok(())
     }
@@ -528,9 +705,10 @@ impl Core {
     /// Deja la posición con exactamente `target` participaciones (las que
     /// muestra el bróker) con una operación de ajuste, sin cambiar lo invertido.
     pub fn set_units(&mut self, inv_id: i64, target: f64) -> R<f64> {
-        if !(target.is_finite() && target >= 0.0) {
+        if !(target.is_finite() && target > 0.0) {
             return err("Participaciones no válidas");
         }
+        self.ensure_ops(inv_id)?;
         let current = self.replay_ops(inv_id)?.units;
         let diff = ((target - current) * 1e9).round() / 1e9;
         if diff == 0.0 {
@@ -541,22 +719,14 @@ impl Core {
     }
 
     pub fn delete_op(&mut self, op_id: i64) -> R<()> {
-        let op: (i64, String, f64, i64, String, String) = self
+        let inv_id: i64 = self
             .conn
-            .query_row(
-                "SELECT investment_id, type, units, amount_cents, date, created_at FROM investment_ops WHERE id = ?",
-                [op_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
+            .query_row("SELECT investment_id FROM investment_ops WHERE id = ?", [op_id], |r| r.get(0))
             .map_err(|_| "Operación no encontrada".to_string())?;
-        self.conn.execute("DELETE FROM investment_ops WHERE id = ?", [op_id]).e()?;
-        if let Err(e) = self.sync_from_ops(op.0) {
-            let _ = self.conn.execute(
-                "INSERT INTO investment_ops (id, investment_id, type, units, amount_cents, date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![op_id, op.0, op.1, op.2, op.3, op.4, op.5],
-            );
-            return Err(e);
-        }
+        self.atomic(|core| {
+            core.conn.execute("DELETE FROM investment_ops WHERE id = ?", [op_id]).e()?;
+            core.sync_from_ops(inv_id).map(|_| ())
+        })?;
         self.touch();
         Ok(())
     }
@@ -595,6 +765,92 @@ mod tests {
         c.add_op(id, "venta", 3.7716, 40000, &crate::util::today_str()).unwrap();
         let r = c.replay_ops(id).unwrap();
         assert_eq!(r.realized_gain_cents, 2500, "vende la mitad: coste 375 €, cobra 400 €");
+    }
+
+    /// Corregir unidades o coste conserva compras, ventas y ganancias.
+    #[test]
+    fn editar_no_borra_el_historial() {
+        let mut c = test_core();
+        // Solo la compra inicial: se corrige esa misma.
+        let id = c.save_investment(None, "ETF", "manual", "", 10.0, 100000, Some(110.0)).unwrap();
+        c.conn.execute("UPDATE investment_ops SET date = '2026-01-10'", []).unwrap();
+        c.save_investment(Some(id), "ETF", "manual", "", 10.5, 105000, Some(110.0)).unwrap();
+        let r = c.replay_ops(id).unwrap();
+        assert_eq!((r.ops.len(), r.ops[0].date.as_str(), r.units, r.cost_cents), (1, "2026-01-10", 10.5, 105000));
+        // Con más operaciones, un ajuste.
+        c.add_op(id, "compra", 5.0, 60000, "2026-02-01").unwrap();
+        c.add_op(id, "venta", 3.0, 40000, "2026-03-01").unwrap();
+        let before = c.replay_ops(id).unwrap();
+        c.save_investment(Some(id), "ETF mundial", "manual", "", 12.0, 120000, Some(110.0)).unwrap();
+        let r = c.replay_ops(id).unwrap();
+        assert_eq!((r.ops.len(), r.units, r.cost_cents), (4, 12.0, 120000));
+        assert_eq!(r.realized_gain_cents, before.realized_gain_cents);
+        // Cambiar solo el nombre o el precio no apunta nada.
+        c.save_investment(Some(id), "Otro", "manual", "", 12.0, 120000, Some(111.0)).unwrap();
+        assert_eq!(c.replay_ops(id).unwrap().ops.len(), 4);
+        assert!(c.save_investment(Some(id), "Otro", "manual", "", 0.0, 0, Some(111.0)).is_err());
+    }
+
+    #[test]
+    fn vender_entera_cierra_la_posicion() {
+        let mut c = test_core();
+        let id = c.save_investment(None, "ETF", "manual", "", 3.0, 100000, Some(400.0)).unwrap();
+        let today = crate::util::today_str();
+        c.add_op(id, "venta", 3.0, 125000, &today).unwrap();
+        let r = c.replay_ops(id).unwrap();
+        assert_eq!((r.units, r.cost_cents, r.realized_gain_cents), (0.0, 0, 25000));
+        let pf = c.portfolio();
+        assert!(pf.items[0].closed());
+        assert_eq!((pf.value_cents, pf.cost_cents, pf.items[0].realized_cents), (0, 0, 25000));
+        assert!(c.has_sales(id));
+        // Se puede renombrar cerrada y volver a comprar.
+        c.save_investment(Some(id), "ETF viejo", "manual", "", 0.0, 0, Some(400.0)).unwrap();
+        c.add_op(id, "compra", 1.0, 40000, &today).unwrap();
+        assert!(!c.portfolio().items[0].closed());
+        // No se vende más de lo que hay, y un error no deja nada a medias.
+        let n = c.replay_ops(id).unwrap().ops.len();
+        assert!(c.add_op(id, "venta", 5.0, 1, &today).is_err());
+        assert!(c.add_op(id, "venta", 1.0, 1, "32/13/2026").is_err());
+        assert_eq!(c.replay_ops(id).unwrap().ops.len(), n);
+    }
+
+    #[test]
+    fn sin_precio_no_es_una_perdida() {
+        let mut c = test_core();
+        c.save_investment(None, "Nueva", "yahoo", "XXXX.DE", 10.0, 100000, None).unwrap();
+        let pf = c.portfolio();
+        assert_eq!((pf.value_cents, pf.gain_cents(), pf.unpriced), (100000, 0, 1));
+        assert_eq!(pf.items[0].gain_cents(), None);
+    }
+
+    /// La renta usa FIFO; la posición, coste medio.
+    #[test]
+    fn ventas_fifo() {
+        let mut c = test_core();
+        let id = c.save_investment(None, "ETF", "manual", "", 10.0, 100000, Some(210.0)).unwrap();
+        c.conn.execute("UPDATE investment_ops SET date = '2026-01-10'", []).unwrap();
+        c.add_op(id, "compra", 10.0, 200000, "2026-02-01").unwrap();
+        c.add_op(id, "venta", 10.0, 210000, "2026-03-01").unwrap();
+        let r = c.replay_ops(id).unwrap();
+        assert_eq!(r.sales[0].gain_cents, 110000, "salen las 10 de enero, a 100 €");
+        assert_eq!((r.realized_gain_cents, r.cost_cents), (60000, 150000));
+        // Media venta de lo que queda, tras cuadrar unidades (reparto proporcional).
+        c.set_units(id, 8.0).unwrap();
+        c.add_op(id, "venta", 4.0, 90000, &crate::util::today_str()).unwrap();
+        assert_eq!(c.replay_ops(id).unwrap().sales[1].gain_cents, -10000);
+    }
+
+    /// Solo inversiones manuales: también se guarda la foto del día, una vez.
+    #[test]
+    fn foto_diaria_de_las_manuales() {
+        let mut c = test_core();
+        c.save_investment(None, "Fondo", "manual", "", 2.0, 10000, Some(60.0)).unwrap();
+        assert!(c.price_requests().is_empty());
+        c.store_prices(&[]);
+        let v = c.version;
+        assert_eq!(c.conn.query_row("SELECT investments_cents FROM networth_snapshots", [], |r| r.get::<_, i64>(0)).unwrap(), 12000);
+        c.store_prices(&[]);
+        assert_eq!(c.version, v, "sin cambios no hay nada que guardar");
     }
 
     #[test]

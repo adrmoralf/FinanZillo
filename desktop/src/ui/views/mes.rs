@@ -179,7 +179,7 @@ fn center(ws: &mut Workspace, ui: &mut Ui) {
     for t in &recent {
         match tx_row(ws, ui, t, true) {
             RowAction::Edit => ws.modal = Modal::edit_tx(t),
-            RowAction::Delete => ws.modal = Modal::confirm_delete_tx(t),
+            RowAction::Delete => ws.modal = Modal::confirm_delete_tx(t, ws.privacy),
             RowAction::Repeat => {
                 let r = ws.core.create_tx(&crate::ledger::TxInput {
                     ty: t.ty.clone(),
@@ -362,7 +362,7 @@ fn templates_row(ws: &mut Workspace, ui: &mut Ui) {
             if r.clicked() {
                 let res = ws.core.use_template(t.id);
                 if let Some(id) = ws.report(res, None) {
-                    ws.toast_undo(format!("Apuntado: {} −{}", t.name, util::eur(t.amount_cents)), id);
+                    ws.toast_undo(format!("Apuntado: {} −{}", t.name, w::hide(util::eur(t.amount_cents), ws.privacy)), id);
                 }
             }
             r.context_menu(|ui| {
@@ -417,7 +417,7 @@ fn side(ws: &mut Workspace, ui: &mut Ui) {
             }
         });
         if resp.clicked() {
-            ws.modal = Modal::edit_account(a);
+            ws.modal = Modal::edit_account(&ws.core, a);
         }
         w::hline(ui);
     }

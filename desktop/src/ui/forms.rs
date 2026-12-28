@@ -6,7 +6,7 @@ use egui_phosphor::light as ic;
 use super::theme::{self, p};
 use super::widgets::{self as w, Kind};
 use super::workspace::Workspace;
-use crate::ledger::accounts::Account;
+use crate::ledger::accounts::{self, Account};
 use crate::ledger::recurring::Recurring;
 use crate::ledger::{Core, Transfer, Tx, TxInput, csv};
 use crate::util;
@@ -38,6 +38,11 @@ pub struct AccountForm {
     pub opening: String,
     pub date: String,
     pub apy: String,
+    /// TAE al abrir el diálogo y desde cuándo rige la nueva si cambia.
+    pub apy_before: f64,
+    pub apy_since: String,
+    /// El banco descuenta el 19 % antes de abonar los intereses.
+    pub withhold: bool,
     pub rename_to: String,
     pub reconcile: String,
     pub current_cents: i64,
@@ -256,23 +261,23 @@ impl Modal {
             cat_guessed: false,
         })
     }
-    pub fn confirm_delete_tx(t: &Tx) -> Modal {
+    pub fn confirm_delete_tx(t: &Tx, privacy: bool) -> Modal {
         Modal::Confirm {
             title: "¿Borrar este movimiento?".into(),
             body: format!(
                 "{} · {} · {}",
                 if t.note.is_empty() { &t.category_name } else { &t.note },
-                util::eur(t.amount_cents),
+                w::hide(util::eur(t.amount_cents), privacy),
                 util::date_label(&t.date)
             ),
             button: "Borrar".into(),
             action: Confirm::DeleteTx(t.id),
         }
     }
-    pub fn confirm_delete_transfer(t: &Transfer) -> Modal {
+    pub fn confirm_delete_transfer(t: &Transfer, privacy: bool) -> Modal {
         Modal::Confirm {
             title: "¿Borrar esta transferencia?".into(),
-            body: format!("{} → {} · {}", t.from_account, t.to_account, util::eur(t.amount_cents)),
+            body: format!("{} → {} · {}", t.from_account, t.to_account, w::hide(util::eur(t.amount_cents), privacy)),
             button: "Borrar".into(),
             action: Confirm::DeleteTransfer(t.id),
         }
@@ -284,19 +289,28 @@ impl Modal {
             opening: String::new(),
             date: util::today_str(),
             apy: String::new(),
+            apy_before: 0.0,
+            apy_since: String::new(),
+            withhold: true,
             rename_to: String::new(),
             reconcile: String::new(),
             current_cents: 0,
             error: String::new(),
         })
     }
-    pub fn edit_account(a: &Account) -> Modal {
+    pub fn edit_account(core: &Core, a: &Account) -> Modal {
+        // Sin saldo inicial, la fecha propuesta es la del primer movimiento:
+        // guardar sin tocar nada no puede dejar movimientos fuera del saldo.
+        let date = if a.opening_date.starts_with("1970") { core.first_movement(&a.name).unwrap_or_else(util::today_str) } else { a.opening_date.clone() };
         Modal::Account(AccountForm {
             original: Some(a.name.clone()),
             name: a.name.clone(),
             opening: amount_str(a.opening_cents),
-            date: if a.opening_date.starts_with("1970") { util::today_str() } else { a.opening_date.clone() },
+            date,
             apy: if a.apy > 0.0 { util::fmt_apy(a.apy) } else { String::new() },
+            apy_before: a.apy,
+            apy_since: util::today_str(),
+            withhold: !a.stored || a.withholding > 0.0,
             rename_to: a.name.clone(),
             reconcile: String::new(),
             current_cents: a.current_cents,
@@ -323,6 +337,39 @@ fn date_field(ui: &mut Ui, v: &mut String) {
 
 fn norm_date(v: &str) -> Option<String> {
     csv::parse_date(v)
+}
+
+/// Categorías activas de un tipo. «Otros» es el valor por defecto (sin
+/// categoría): no se repite aunque exista como categoría.
+fn category_options(ws: &Workspace, ty: &str, current: &mut Option<i64>) -> Vec<(Option<i64>, String)> {
+    let fallback = if ty == "gasto" { "Otros" } else { "Otros ingresos" };
+    let mut opts = vec![(None, fallback.to_string())];
+    for (id, name) in ws.active_categories(ty) {
+        if !name.eq_ignore_ascii_case(fallback) {
+            opts.push((id, name));
+        } else if *current == id {
+            *current = None;
+        }
+    }
+    opts
+}
+
+/// La regla que describe el formulario (importe 0 si no se entiende).
+fn recurring_from(f: &RecurringForm) -> Recurring {
+    Recurring {
+        kind: ["movimiento", "movimiento", "traspaso", "aportacion"][f.kind].into(),
+        ty: if f.kind == 1 { "ingreso".into() } else { "gasto".into() },
+        amount_cents: util::eval_amount_cents(&f.amount).unwrap_or(0),
+        category_id: f.cat,
+        note: f.note.clone(),
+        account: f.account.clone(),
+        day_of_month: f.day.trim().parse().unwrap_or(0),
+        active: f.active,
+        from_account: f.from.clone(),
+        to_account: f.to.clone(),
+        investment_id: f.inv,
+        ..Default::default()
+    }
 }
 
 fn field(ui: &mut Ui, label: &str) {
@@ -440,7 +487,8 @@ pub fn show(ws: &mut Workspace, ctx: &egui::Context) {
     let mut keep = true;
     // Esc se lee antes de pintar: si no, el campo con el cursor se la queda
     // (para soltar el foco) y el diálogo no se cerraba.
-    let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+    // Con un desplegable abierto, Esc solo cierra el desplegable.
+    let esc = ctx.input(|i| i.key_pressed(Key::Escape)) && !w::popup_open(ctx);
     let width = match &modal {
         Modal::Csv(_) | Modal::CategoryDetail { .. } | Modal::Payslip { .. } => 760.0,
         Modal::PayrollImport(st) => {
@@ -557,7 +605,7 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                     r.request_focus();
                     f.focus = false;
                 }
-                let calc = util::eval_amount_cents(&f.amount).filter(|_| f.amount.trim_start_matches(['+', '-']).contains(['+', '-', '*', '/', 'x']));
+                let calc = util::eval_amount_cents(&f.amount).filter(|_| f.amount.trim_start_matches(['+', '-']).contains(['+', '-', '*', '/', 'x', 'X', '×']));
                 let hint = match calc {
                     Some(v) => format!("= {}", util::eur(v)),
                     None => "IMPORTE · ADMITE CUENTAS: 12,50+3*2".to_string(),
@@ -613,19 +661,7 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 });
             } else {
                 form_label(ui, ic::TAG_SIMPLE, "Categoría");
-                // «Otros» es el valor por defecto (sin categoría): no se repite
-                // aunque exista como categoría.
-                let fallback = if ty == "gasto" { "Otros" } else { "Otros ingresos" };
-                let mut opts = vec![(None, fallback.to_string())];
-                for (id, name) in ws.active_categories(ty) {
-                    if name.eq_ignore_ascii_case(fallback) {
-                        if f.cat == id {
-                            f.cat = None;
-                        }
-                    } else {
-                        opts.push((id, name));
-                    }
-                }
+                let opts = category_options(ws, ty, &mut f.cat);
                 let before = f.cat;
                 w::search_select(ui, "tx_cat", &mut f.cat, &opts, full, "Escribe para buscar o elige abajo…");
                 ui.add_space(6.0);
@@ -675,8 +711,13 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 return false;
             }
             if del {
-                let r = if let Some(id) = f.id { ws.core.delete_tx(id) } else { ws.core.delete_transfer(f.transfer_id.unwrap_or(0)) };
-                return ws.report(r, Some("Borrado")).is_none();
+                let transfer = f.transfer_id.and_then(|id| ws.core.transfers(None, None).into_iter().find(|t| t.id == id));
+                if let Some(t) = f.id.and_then(|id| ws.core.transaction(id)) {
+                    ws.modal = Modal::confirm_delete_tx(&t, ws.privacy);
+                } else if let Some(t) = transfer {
+                    ws.modal = Modal::confirm_delete_transfer(&t, ws.privacy);
+                }
+                return false;
             }
             if save {
                 let Some(cents) = util::eval_amount_cents(&f.amount).filter(|c| *c > 0) else {
@@ -744,7 +785,7 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 w::text_field(ui, &mut f.name, "Banco, tarjeta, efectivo…", f32::INFINITY);
             } else {
                 ui.label(RichText::new(&f.name).font(theme::medium(16.0)));
-                ui.label(RichText::new(format!("Saldo actual: {}", util::eur(f.current_cents))).font(theme::mono(13.0)).color(pal.ink2));
+                ui.label(RichText::new(format!("Saldo actual: {}", w::hide(util::eur(f.current_cents), ws.privacy))).font(theme::mono(13.0)).color(pal.ink2));
             }
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -756,14 +797,69 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                     date_field(ui, &mut f.date);
                 });
             });
-            field(ui, "TAE % (solo cuentas remuneradas)");
-            w::mono_field(ui, &mut f.apy, "0", 100.0);
-            ui.label(
-                RichText::new("Con TAE, el interés se calcula a diario y el último día de cada mes se apunta como ingreso en «Intereses».")
-                    .font(theme::ui_font(12.0))
-                    .color(pal.muted),
-            );
+            let apy: f64 = if f.apy.trim().is_empty() { 0.0 } else { f.apy.trim().replace('%', "").replace(',', ".").parse().unwrap_or(-1.0) };
+            // Movimientos que ese saldo inicial dejaría fuera: se dice antes de guardar.
+            let name = f.original.clone().unwrap_or_else(|| f.name.clone());
+            let left_out = norm_date(&f.date).map(|d| ws.core.movements_before(&name, &d)).unwrap_or(0);
+            if left_out > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(ic::WARNING).font(theme::icon(14.0)).color(pal.warning));
+                    let n = if left_out == 1 { "1 movimiento anterior a esa fecha no cuenta".to_string() } else { format!("{left_out} movimientos anteriores a esa fecha no cuentan") };
+                    ui.label(RichText::new(format!("{n} en el saldo: el saldo inicial ya debe incluirlos.")).font(theme::ui_font(12.0)).color(pal.ink2));
+                });
+            }
+            let changed = f.original.is_some() && (apy - f.apy_before).abs() > 1e-9;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    field(ui, "TAE % (cuenta remunerada)");
+                    w::mono_field(ui, &mut f.apy, "0", 100.0);
+                });
+                if changed {
+                    ui.vertical(|ui| {
+                        field(ui, if f.apy_before > 0.0 { "La nueva TAE rige desde" } else { "Da intereses desde" });
+                        date_field(ui, &mut f.apy_since);
+                    });
+                }
+            });
+            let small = |t: String| RichText::new(t).font(theme::ui_font(12.0)).color(pal.muted);
+            if apy > 0.0 {
+                ui.checkbox(&mut f.withhold, "El banco descuenta el 19 % de IRPF (lo normal en España)");
+                // Lo que se debería ver abonado hoy: sirve para contrastarlo con el banco.
+                let gross = f.current_cents.max(0) as f64 / 100.0 * accounts::daily_rate(apy);
+                let net = if f.withhold { gross * 0.81 } else { gross };
+                let dec = |v: f64, n: usize| format!("{v:.n$}").replace('.', ",");
+                let mut t = format!("{} % TAE = {} % TIN.", util::fmt_apy(apy), dec(accounts::nominal_rate(apy), 2));
+                if gross > 0.0 {
+                    t.push_str(&format!(" Con tu saldo, cada día: {} € brutos, {} € abonados.", dec(gross, 3), dec(net, 3)));
+                }
+                ui.label(RichText::new(w::hide(t, ws.privacy)).font(theme::mono(11.5)).color(pal.ink2));
+            }
+            ui.label(small("El interés se calcula a diario y el último día del mes se apunta en «Intereses» lo que te abonan.".into()));
             let mut extra_close = false;
+            if let Some(orig) = f.original.clone() {
+                let rates = ws.core.account_rates(&orig);
+                for (from, r) in &rates {
+                    ui.horizontal(|ui| {
+                        ui.label(small(format!("{} % TAE desde el {}", util::fmt_apy(*r), util::date_label(from))));
+                        if w::icon_button_sm(ui, ic::TRASH, "Quitar este tramo").clicked() {
+                            let res = ws.core.delete_account_rate(&orig, from);
+                            if ws.report(res, Some("Tramo de TAE quitado")).is_some() {
+                                extra_close = true;
+                            }
+                        }
+                    });
+                }
+                if f.apy_before > 0.0 && !changed && w::button(ui, Some(ic::ARROW_CLOCKWISE), "Recalcular lo ya apuntado", Kind::Ghost)
+                    .on_hover_text("Rehace los intereses de meses anteriores con la TAE y la retención guardadas. No toca los que hayas editado. Si habías cuadrado el saldo con un ajuste, revísalo después.")
+                    .clicked()
+                {
+                    let res = ws.core.recompute_interest(&orig);
+                    if let Some((before, after)) = ws.report(res, None) {
+                        ws.toast(format!("Intereses recalculados: {} → {}", w::hide(util::eur(before), ws.privacy), w::hide(util::eur(after), ws.privacy)), false);
+                        extra_close = true;
+                    }
+                }
+            }
             if let Some(orig) = f.original.clone() {
                 ui.add_space(10.0);
                 w::hline(ui);
@@ -776,7 +872,7 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                                 let r = ws.core.reconcile(&orig, real);
                                 if let Some(diff) = ws.report(r, None) {
                                     ws.toast(
-                                        if diff == 0 { "Ya cuadraba".to_string() } else { format!("Ajuste apuntado: {}", util::eur_signed(diff)) },
+                                        if diff == 0 { "Ya cuadraba".to_string() } else { format!("Ajuste apuntado: {}", w::hide(util::eur_signed(diff), ws.privacy)) },
                                         false,
                                     );
                                     extra_close = true;
@@ -818,17 +914,29 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 return false;
             }
             if save {
+                if f.original.is_none() && ws.cache.accounts.iter().any(|a| a.stored && a.name.eq_ignore_ascii_case(f.name.trim())) {
+                    f.error = "Ya tienes una cuenta con ese nombre: ábrela en la lista para cambiarla".into();
+                    return true;
+                }
                 let opening = if f.opening.trim().is_empty() { Some(0) } else { util::eval_amount_cents(&f.opening) };
                 let Some(opening) = opening else {
                     f.error = "El saldo inicial no es válido".into();
                     return true;
                 };
-                let apy: f64 = if f.apy.trim().is_empty() { 0.0 } else { f.apy.trim().replace('%', "").replace(',', ".").parse().unwrap_or(-1.0) };
                 let Some(date) = norm_date(&f.date) else {
                     f.error = "La fecha no es válida".into();
                     return true;
                 };
-                match ws.core.save_account(&f.name, opening, &date, apy) {
+                let since = if changed {
+                    let Some(d) = norm_date(&f.apy_since) else {
+                        f.error = "La fecha de la nueva TAE no es válida".into();
+                        return true;
+                    };
+                    Some(d)
+                } else {
+                    None
+                };
+                match ws.core.save_account_rate(&f.name, opening, &date, apy, since.as_deref(), if f.withhold { 19.0 } else { 0.0 }) {
                     Ok(()) => {
                         ws.toast("Cuenta guardada", false);
                         return false;
@@ -882,7 +990,7 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 let id = f.id.unwrap_or(0);
                 ws.modal = Modal::Confirm {
                     title: format!("¿Borrar «{}»?", f.name),
-                    body: "Si tiene movimientos se archiva (no se pierde el histórico); si no, se borra.".into(),
+                    body: "Si se usa en movimientos, recurrentes o gastos rápidos se archiva (no se pierde nada); si no, se borra.".into(),
                     button: "Borrar".into(),
                     action: Confirm::DeleteCategory(id),
                 };
@@ -925,8 +1033,10 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 0 | 1 => {
                     let ty = if f.kind == 1 { "ingreso" } else { "gasto" };
                     field(ui, "Categoría");
-                    let mut opts = vec![(None, "Otros".to_string())];
-                    opts.extend(ws.active_categories(ty));
+                    let opts = category_options(ws, ty, &mut f.cat);
+                    if !opts.iter().any(|(id, _)| *id == f.cat) && ws.cache.categories.iter().any(|c| Some(c.id) == f.cat && c.ty != ty) {
+                        f.cat = None;
+                    }
                     w::select(ui, "rec_cat", &mut f.cat, &opts, 300.0);
                     field(ui, "Cuenta");
                     account_picker(ui, "rec_acc", &mut f.account, &accounts, false, &mut dummy);
@@ -951,6 +1061,11 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 ui.add_space(6.0);
                 ui.checkbox(&mut f.active, "Activo");
             }
+            let rule = recurring_from(f);
+            if let Some(hint) = ws.core.recurring_hint(f.id, &rule) {
+                ui.add_space(8.0);
+                ui.label(RichText::new(hint).font(theme::ui_font(12.5)).color(pal.ink2));
+            }
             let (save, cancel, del) = footer(ui, &f.error, "Guardar", f.id.map(|_| "Borrar"));
             if cancel {
                 return false;
@@ -965,25 +1080,11 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 return false;
             }
             if save {
-                let Some(cents) = util::eval_amount_cents(&f.amount).filter(|c| *c > 0) else {
+                if rule.amount_cents <= 0 {
                     f.error = "Escribe un importe mayor que cero".into();
                     return true;
-                };
-                let r = Recurring {
-                    kind: ["movimiento", "movimiento", "traspaso", "aportacion"][f.kind].into(),
-                    ty: if f.kind == 1 { "ingreso".into() } else { "gasto".into() },
-                    amount_cents: cents,
-                    category_id: f.cat,
-                    note: f.note.clone(),
-                    account: f.account.clone(),
-                    day_of_month: f.day.trim().parse().unwrap_or(0),
-                    active: f.active,
-                    from_account: f.from.clone(),
-                    to_account: f.to.clone(),
-                    investment_id: f.inv,
-                    ..Default::default()
-                };
-                match ws.core.save_recurring(f.id, &r) {
+                }
+                match ws.core.save_recurring(f.id, &rule) {
                     Ok(_) => {
                         ws.toast("Recurrente guardado", false);
                         return false;
@@ -1021,16 +1122,13 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                         ui.spinner();
                     }
                 });
-                if let Some(rx) = &ws.search_rx {
-                    if let Ok(hits) = rx.try_recv() {
-                        f.hits = hits;
-                        f.searching = false;
-                        ws.search_rx = None;
-                        if f.hits.is_empty() {
-                            f.error = "Sin resultados (o sin conexión)".into();
-                        } else {
-                            f.error.clear();
-                        }
+                if let Some(hits) = super::workspace::poll(&mut ws.search_rx) {
+                    f.hits = hits.unwrap_or_default();
+                    f.searching = false;
+                    if f.hits.is_empty() {
+                        f.error = "Sin resultados (o sin conexión)".into();
+                    } else {
+                        f.error.clear();
                     }
                 }
                 for h in f.hits.clone() {
@@ -1071,7 +1169,7 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
             });
             if f.id.is_some() {
                 ui.label(
-                    RichText::new("Cambiar unidades o coste aquí reinicia el historial de operaciones a un único lote.").font(theme::ui_font(12.0)).color(pal.muted),
+                    RichText::new("Si ya hay compras o ventas, cambiar unidades o coste apunta un ajuste con la diferencia: el historial se conserva.").font(theme::ui_font(12.0)).color(pal.muted),
                 );
             }
             let (save, cancel, del) = footer(ui, &f.error, "Guardar", f.id.map(|_| "Borrar"));
@@ -1079,18 +1177,24 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 return false;
             }
             if del {
+                let sold = f.id.is_some_and(|id| ws.core.has_sales(id));
                 ws.modal = Modal::Confirm {
                     title: format!("¿Borrar «{}»?", f.name),
-                    body: "Se borran la posición y su historial de operaciones.".into(),
+                    body: if sold {
+                        "Se borran la posición y su historial. Tiene ventas: su ganancia o pérdida dejará de contar en Renta. Si la has vendido entera no hace falta borrarla, queda en «Cerradas».".into()
+                    } else {
+                        "Se borran la posición y su historial de operaciones. Si la has vendido, apunta mejor la venta en «Compras y ventas»: así cuenta en Renta.".into()
+                    },
                     button: "Borrar".into(),
                     action: Confirm::DeleteInvestment(f.id.unwrap_or(0)),
                 };
                 return false;
             }
             if save {
-                let units: f64 = f.units.trim().replace(',', ".").parse().unwrap_or(-1.0);
+                let units = util::parse_units(&f.units).unwrap_or(-1.0);
                 let cost = if f.cost.trim().is_empty() { Some(0) } else { util::eval_amount_cents(&f.cost) };
-                let manual = if f.provider == 2 { util::eval_amount_cents(&f.manual).map(|c| c as f64 / 100.0) } else { None };
+                // El precio puede llevar más de dos decimales («1,2345»).
+                let manual = if f.provider == 2 { util::parse_price(&f.manual).or_else(|| util::eval_amount_cents(&f.manual).map(|c| c as f64 / 100.0)) } else { None };
                 let Some(cost) = cost else {
                     f.error = "El coste no es válido".into();
                     return true;
@@ -1110,7 +1214,9 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
         Modal::Ops(f) => {
             title(ui, &format!("Operaciones · {}", f.name));
             let rep = ws.core.replay_ops(f.inv_id).unwrap_or_default();
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+            // En ventanas bajas encoge la lista, no el resto del diálogo.
+            let list_h = (ui.ctx().content_rect().height() - 560.0).clamp(90.0, 220.0);
+            egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
                 for op in rep.ops.iter().rev() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(util::date_label(&op.date)).font(theme::mono(12.0)).color(pal.muted));
@@ -1121,11 +1227,15 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                         };
                         ui.label(RichText::new(util::cap(&op.ty)).color(col));
                         if op.ty == "ajuste" {
-                            ui.label(RichText::new(format!("{:+} ud", (op.units * 1e6).round() / 1e6).replace('.', ",")).font(theme::mono(12.5)));
-                            ui.label(RichText::new("cuadre con el bróker").font(theme::ui_font(12.0)).color(pal.muted));
+                            if op.units != 0.0 {
+                                ui.label(RichText::new(format!("{}{} ud", if op.units > 0.0 { "+" } else { "" }, util::fmt_dec(op.units, 6))).font(theme::mono(12.5)));
+                            }
+                            if op.amount_cents != 0 {
+                                ui.label(RichText::new(w::hide(format!("invertido {}", util::eur_signed(op.amount_cents)), ws.privacy)).font(theme::mono(12.5)));
+                            }
                         } else {
-                            ui.label(RichText::new(format!("{} ud", ((op.units * 1e6).round() / 1e6).to_string().replace('.', ","))).font(theme::mono(12.5)));
-                            ui.label(RichText::new(util::eur(op.amount_cents)).font(theme::mono(12.5)));
+                            ui.label(RichText::new(format!("{} ud", util::fmt_dec(op.units, 6))).font(theme::mono(12.5)));
+                            ui.label(RichText::new(w::hide(util::eur(op.amount_cents), ws.privacy)).font(theme::mono(12.5)));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if w::icon_button(ui, ic::TRASH, "Borrar operación").clicked() {
@@ -1139,9 +1249,9 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
             ui.label(
                 RichText::new(format!(
                     "Posición: {} ud · coste {} · ganancia realizada {}",
-                    ((rep.units * 1e6).round() / 1e6).to_string().replace('.', ","),
-                    util::eur(rep.cost_cents),
-                    util::eur_signed(rep.realized_gain_cents)
+                    util::fmt_dec(rep.units, 6),
+                    w::hide(util::eur(rep.cost_cents), ws.privacy),
+                    w::hide(util::eur_signed(rep.realized_gain_cents), ws.privacy)
                 ))
                 .font(theme::mono(12.0))
                 .color(pal.ink2),
@@ -1156,13 +1266,13 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 w::mono_field(ui, &mut f.broker_units, "unidades", 120.0);
                 ui.label(RichText::new("o").color(pal.muted));
                 w::mono_field(ui, &mut f.broker_value, "valor actual €", 130.0);
-                let target = match (f.broker_units.trim().replace(',', ".").parse::<f64>().ok().filter(|u| *u >= 0.0), util::eval_amount_cents(&f.broker_value), price) {
+                let target = match (util::parse_units(&f.broker_units).filter(|u| *u > 0.0), util::eval_amount_cents(&f.broker_value), price) {
                     (Some(u), _, _) => Some(u),
                     (None, Some(v), Some(p)) if p > 0.0 => Some(v as f64 / 100.0 / p),
                     _ => None,
                 };
                 if let Some(t) = target {
-                    ui.label(RichText::new(format!("= {} ud", format!("{:.4}", t).replace('.', ","))).font(theme::mono(12.5)).color(pal.ink2));
+                    ui.label(RichText::new(format!("= {} ud", util::fmt_dec(t, 4))).font(theme::mono(12.5)).color(pal.ink2));
                 }
                 if w::button_ex(ui, Some(ic::SCALES), "Cuadrar", Kind::Secondary, false, target.is_some()).clicked() {
                     if let Some(t) = target {
@@ -1193,7 +1303,12 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     field(ui, "Unidades");
-                    w::mono_field(ui, &mut f.units, "0", 120.0);
+                    ui.horizontal(|ui| {
+                        w::mono_field(ui, &mut f.units, "0", 120.0);
+                        if f.ty == 1 && rep.units > 0.0 && w::button(ui, None, "Todas", Kind::Ghost).on_hover_text("Vender la posición entera: queda en «Cerradas»").clicked() {
+                            f.units = util::fmt_dec(rep.units, 9);
+                        }
+                    });
                 });
                 ui.vertical(|ui| {
                     field(ui, if f.ty == 0 { "Pagado (€)" } else { "Cobrado (€)" });
@@ -1207,12 +1322,15 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 return false;
             }
             if save {
-                let units: f64 = f.units.trim().replace(',', ".").parse().unwrap_or(-1.0);
+                let units = util::parse_units(&f.units).unwrap_or(-1.0);
                 let Some(amount) = util::eval_amount_cents(&f.amount).filter(|c| *c >= 0) else {
                     f.error = "El importe no es válido".into();
                     return true;
                 };
-                let date = norm_date(&f.date).unwrap_or_else(util::today_str);
+                let Some(date) = norm_date(&f.date) else {
+                    f.error = "La fecha no es válida (AAAA-MM-DD)".into();
+                    return true;
+                };
                 match ws.core.add_op(f.inv_id, if f.ty == 0 { "compra" } else { "venta" }, units, amount, &date) {
                     Ok(()) => {
                         ws.toast("Operación añadida", false);
@@ -1319,8 +1437,7 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 });
             });
             field(ui, "Categoría");
-            let mut opts = vec![(None, "Otros".to_string())];
-            opts.extend(ws.active_categories("gasto"));
+            let opts = category_options(ws, "gasto", &mut f.cat);
             w::select(ui, "tpl_cat", &mut f.cat, &opts, 300.0);
             field(ui, "Cuenta");
             let mut dummy = String::new();
@@ -1505,14 +1622,17 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                     ("Concepto", &mut f.map.nota, "c_nota"),
                     ("Categoría", &mut f.map.categoria, "c_cat"),
                     ("Cuenta", &mut f.map.cuenta, "c_cta"),
+                    ("Tipo de movimiento", &mut f.map.tipo, "c_tipo"),
+                    ("Etiquetas", &mut f.map.etiquetas, "c_tags"),
                 ] {
                     ui.label(label);
                     w::select(ui, id, slot, &cols, 240.0);
                     ui.end_row();
                 }
-                ui.label("Tipo");
+                ui.label("Gasto o ingreso");
+                let auto = if f.map.tipo.is_some() { "Según la columna de tipo o el signo" } else { "Según el signo (negativo = gasto)" };
                 let modes = vec![
-                    ("signo".to_string(), "Según el signo (negativo = gasto)".to_string()),
+                    ("signo".to_string(), auto.to_string()),
                     ("gasto".into(), "Todos gastos".into()),
                     ("ingreso".into(), "Todos ingresos".into()),
                 ];
@@ -1529,10 +1649,10 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 for it in items.iter().take(5) {
                     ui.label(RichText::new(&it.date).font(theme::mono(12.0)));
                     ui.label(&it.ty);
-                    ui.label(RichText::new(util::fmt_num(it.amount_cents)).font(theme::mono(12.0)));
+                    ui.label(RichText::new(w::hide(util::fmt_num(it.amount_cents), ws.privacy)).font(theme::mono(12.0)));
                     ui.label(&it.category);
                     ui.label(&it.note);
-                    ui.label(&it.account);
+                    ui.label(if it.to_account.is_empty() { it.account.clone() } else { format!("{} → {}", it.account, it.to_account) });
                     ui.end_row();
                 }
             });
@@ -1551,7 +1671,7 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 }
                 match ws.core.import_items(&items) {
                     Ok((c, d)) => {
-                        ws.toast(format!("Importados {c} movimientos{}", if d > 0 { format!(" ({d} duplicados omitidos)") } else { String::new() }), false);
+                        ws.toast(format!("Importados {c} movimientos{}", if d > 0 { format!(" ({d} ya estaban y se han omitido)") } else { String::new() }), false);
                         return false;
                     }
                     Err(e) => f.error = e,
@@ -1576,15 +1696,7 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                             Confirm::DeleteInvestment(id) => ws.core.delete_investment(*id),
                             Confirm::DeleteGoal(id) => ws.core.delete_goal(*id),
                             Confirm::DeletePayslip(id) => ws.core.delete_payslip(*id),
-                            Confirm::ReimportWeb(path) => match crate::db::import_sqlite_file(path) {
-                                Ok(conn) => {
-                                    ws.core.conn = conn;
-                                    ws.core.touch();
-                                    ws.core.apply_pending();
-                                    Ok(())
-                                }
-                                Err(e) => Err(e),
-                            },
+                            Confirm::ReimportWeb(path) => ws.import_database(path),
                         };
                         ws.report(r, Some("Hecho"));
                         close = true;

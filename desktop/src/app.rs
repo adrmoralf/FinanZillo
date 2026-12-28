@@ -2,7 +2,7 @@
 //! desbloquearlo. Luego cede el control al espacio de trabajo.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use egui::{Align2, RichText, Ui, vec2};
 
@@ -19,7 +19,8 @@ enum Phase {
     Setup { pass: String, pass2: String, import: bool, import_path: Option<PathBuf>, error: String },
     /// `hello_tried`: ya se pidió el PIN de Windows en esta pantalla (no repetir solo).
     Locked { pass: String, error: String, attempts: u32, hello_tried: bool },
-    Busy { rx: Receiver<Opened>, label: String },
+    /// `attempts`: contraseñas falladas seguidas (cada una espera un poco más).
+    Busy { rx: Receiver<Opened>, label: String, attempts: u32 },
     Open(Box<Workspace>),
 }
 
@@ -28,6 +29,8 @@ pub struct App {
     dark: bool,
     applied: Option<bool>,
     title: String,
+    /// Ya se avisó de que cerrar ahora pierde cambios: la próxima vez se cierra.
+    close_warned: bool,
     #[cfg(debug_assertions)]
     shots: Option<crate::ui::testdrive::Shots>,
 }
@@ -47,6 +50,7 @@ impl App {
             dark,
             applied: None,
             title: String::new(),
+            close_warned: false,
             #[cfg(debug_assertions)]
             shots: crate::ui::testdrive::Shots::from_env(),
         }
@@ -176,7 +180,7 @@ impl eframe::App for App {
                         std::thread::spawn(move || {
                             let _ = tx.send(create_new(pw, imp));
                         });
-                        next = Some(Phase::Busy { rx, label: "Cifrando tus datos…".into() });
+                        next = Some(Phase::Busy { rx, label: "Cifrando tus datos…".into(), attempts: 0 });
                     }
                 }
                 Phase::Locked { .. } => {
@@ -185,7 +189,7 @@ impl eframe::App for App {
                         std::thread::spawn(move || {
                             let _ = tx.send(open_existing(pw));
                         });
-                        next = Some(Phase::Busy { rx, label: "Descifrando…".into() });
+                        next = Some(Phase::Busy { rx, label: "Descifrando…".into(), attempts: 0 });
                     }
                 }
                 Phase::Busy { .. } => ctx.request_repaint(),
@@ -247,7 +251,7 @@ impl eframe::App for App {
                                 let _ = tx.send(create_new(pw, imp));
                                 ctx2.request_repaint();
                             });
-                            next = Some(Phase::Busy { rx, label: "Cifrando tus datos…".into() });
+                            next = Some(Phase::Busy { rx, label: "Cifrando tus datos…".into(), attempts: 0 });
                         }
                     }
                 });
@@ -289,7 +293,7 @@ impl eframe::App for App {
                             ctx2.request_repaint();
                         });
                         *attempts += 1;
-                        next = Some(Phase::Busy { rx, label: "Descifrando…".into() });
+                        next = Some(Phase::Busy { rx, label: "Descifrando…".into(), attempts: *attempts });
                     }
                 });
                 if use_hello && next.is_none() {
@@ -300,10 +304,10 @@ impl eframe::App for App {
                         let _ = tx.send(open_with_hello());
                         ctx2.request_repaint();
                     });
-                    next = Some(Phase::Busy { rx, label: "Confirma con tu PIN de Windows…".into() });
+                    next = Some(Phase::Busy { rx, label: "Confirma con tu PIN de Windows…".into(), attempts: *attempts });
                 }
             }
-            Phase::Busy { rx, label } => {
+            Phase::Busy { rx, label, attempts } => {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("fz_focus_frames"), 0u32));
                 let label = label.clone();
                 shell(ui, |ui| {
@@ -312,7 +316,12 @@ impl eframe::App for App {
                         ui.label(RichText::new(label).color(pal.ink2));
                     });
                 });
-                match rx.try_recv() {
+                // Si el hilo se cae sin responder, se dice en vez de esperar siempre.
+                let answer = match rx.try_recv() {
+                    Err(TryRecvError::Disconnected) => Ok(Err("Algo falló al abrir los datos. Inténtalo otra vez.".into())),
+                    r => r,
+                };
+                match answer {
                     Ok(Ok((core, sealer, fresh))) => {
                         let mut ws = Workspace::new(core, sealer, self.dark);
                         if fresh {
@@ -323,7 +332,7 @@ impl eframe::App for App {
                     Ok(Err(e)) => {
                         #[cfg(debug_assertions)]
                         eprintln!("apertura fallida: {e}");
-                        let attempts = 1;
+                        let attempts = *attempts;
                         next = Some(if store::data_file().exists() {
                             Phase::Locked { pass: String::new(), error: e, attempts, hello_tried: true }
                         } else {
@@ -336,10 +345,24 @@ impl eframe::App for App {
             }
             Phase::Open(ws) => {
                 if ws.ui(ui) {
-                    // Bloquear: guardar y volver a pedir la contraseña.
-                    ws.save_now();
-                    // Al bloquear no salta el PIN solo (podrías no estar delante): botón.
-                    next = Some(Phase::Locked { pass: String::new(), error: String::new(), attempts: 0, hello_tried: true });
+                    // Bloquear: guardar y volver a pedir la contraseña. Si no se
+                    // puede guardar, bloquear perdería los cambios.
+                    if ws.save_all() {
+                        // Al bloquear no salta el PIN solo (podrías no estar delante): botón.
+                        next = Some(Phase::Locked { pass: String::new(), error: String::new(), attempts: 0, hello_tried: true });
+                    } else {
+                        ws.lock_refused();
+                    }
+                }
+                // Cerrar la ventana con cambios que no se pueden guardar: se avisa una vez.
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    if ws.save_all() {
+                        self.close_warned = false;
+                    } else if !self.close_warned {
+                        self.close_warned = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        ws.toast("No se pudo guardar lo último. Si cierras otra vez, se perderá: revisa el disco o la carpeta de datos.", true);
+                    }
                 }
             }
         }
@@ -365,7 +388,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Phase::Open(ws) = &mut self.phase {
-            ws.save_now();
+            ws.save_all();
         }
     }
 

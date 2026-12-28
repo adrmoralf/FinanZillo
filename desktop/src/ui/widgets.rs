@@ -262,20 +262,11 @@ pub fn select<T: PartialEq + Clone>(ui: &mut Ui, id: &str, current: &mut T, opti
         .response
 }
 
-/// Minúsculas y sin tildes, para buscar "ocio" en "Ócio" o "alimentacion" en "Alimentación".
-pub fn fold(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| c.to_lowercase())
-        .map(|c| match c {
-            'á' | 'à' | 'ä' | 'â' => 'a',
-            'é' | 'è' | 'ë' | 'ê' => 'e',
-            'í' | 'ì' | 'ï' | 'î' => 'i',
-            'ó' | 'ò' | 'ö' | 'ô' => 'o',
-            'ú' | 'ù' | 'ü' | 'û' => 'u',
-            'ñ' => 'n',
-            c => c,
-        })
-        .collect()
+/// ¿Hay un desplegable abierto? Entonces Esc lo cierra a él, no al diálogo.
+pub fn popup_open(ctx: &egui::Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    let pick = ctx.data(|d| d.get_temp::<u64>(egui::Id::new("fz_pick_open"))).is_some_and(|f| f + 1 >= frame);
+    pick || egui::Popup::is_any_open(ctx)
 }
 
 #[allow(dead_code)]
@@ -304,10 +295,10 @@ pub fn search_select<T: PartialEq + Clone>(ui: &mut Ui, id_src: &str, current: &
     let mut st: PickState = ui.data(|d| d.get_temp(id)).unwrap_or_default();
     let focused = ui.memory(|m| m.has_focus(edit_id));
     let filter = |q: &str| -> Vec<usize> {
-        let q = fold(q.trim());
-        let mut v: Vec<usize> = (0..options.len()).filter(|i| q.is_empty() || fold(&options[*i].1).contains(&q)).collect();
+        let q = crate::util::fold(q.trim());
+        let mut v: Vec<usize> = (0..options.len()).filter(|i| q.is_empty() || crate::util::fold(&options[*i].1).contains(&q)).collect();
         // Primero las que empiezan por lo escrito.
-        v.sort_by_key(|i| !fold(&options[*i].1).starts_with(&q));
+        v.sort_by_key(|i| !crate::util::fold(&options[*i].1).starts_with(&q));
         v
     };
     let mut picked = false;
@@ -386,6 +377,8 @@ pub fn search_select<T: PartialEq + Clone>(ui: &mut Ui, id_src: &str, current: &
             });
         });
         st.popup = Some(area.response.rect);
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("fz_pick_open"), frame));
     } else {
         st.popup = None;
     }
@@ -449,21 +442,25 @@ pub fn segmented_fill(ui: &mut Ui, current: &mut usize, labels: &[&str], width: 
 pub struct Toast {
     pub text: String,
     pub error: bool,
-    pub until: f64,
+    pub secs: f64,
+    /// Cuándo se va; se fija al dibujarlo por primera vez, para que los
+    /// avisos creados antes de abrir la ventana también se vean.
+    pub until: Option<f64>,
     /// Acción «Deshacer»: id del movimiento creado.
     pub undo_tx: Option<i64>,
 }
 
 pub fn show_toasts(ctx: &egui::Context, toasts: &mut Vec<Toast>, now: f64) -> Option<i64> {
-    toasts.retain(|t| t.until > now);
+    toasts.retain_mut(|t| *t.until.get_or_insert(now + t.secs) > now);
     let mut undo = None;
+    let mut dismiss = None;
     if toasts.is_empty() {
         return None;
     }
     let pal = p();
     egui::Area::new(egui::Id::new("toasts")).anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -20.0)).order(egui::Order::Foreground).show(ctx, |ui| {
         for (i, t) in toasts.iter().enumerate() {
-            egui::Frame::new()
+            let frame = egui::Frame::new()
                 .fill(pal.surface2)
                 .stroke(Stroke::new(1.0, if t.error { pal.critical } else { pal.line_strong }))
                 .corner_radius(R2)
@@ -481,11 +478,18 @@ pub fn show_toasts(ctx: &egui::Context, toasts: &mut Vec<Toast>, now: f64) -> Op
                         }
                     });
                 });
+            // Un clic lo quita: puede tapar los botones de un diálogo.
+            if t.undo_tx.is_none() && frame.response.interact(egui::Sense::click()).clicked() {
+                dismiss = Some(i);
+            }
             if i + 1 < toasts.len() {
                 ui.add_space(6.0);
             }
         }
     });
+    if let Some(i) = dismiss {
+        toasts.remove(i);
+    }
     if undo.is_some() {
         toasts.retain(|t| t.undo_tx != undo);
     }

@@ -52,7 +52,16 @@ CREATE TABLE IF NOT EXISTS account_balances (
   opening_cents INTEGER NOT NULL,
   opening_date  TEXT NOT NULL,
   apy           REAL NOT NULL DEFAULT 0,
-  sort_order    INTEGER NOT NULL DEFAULT 0
+  sort_order    INTEGER NOT NULL DEFAULT 0,
+  -- % que el banco retiene de los intereses antes de abonarlos.
+  withholding   REAL NOT NULL DEFAULT 19
+);
+-- Cambios de TAE de una cuenta: cada una rige desde su fecha.
+CREATE TABLE IF NOT EXISTS account_rates (
+  account   TEXT NOT NULL COLLATE NOCASE,
+  from_date TEXT NOT NULL,
+  apy       REAL NOT NULL,
+  PRIMARY KEY (account, from_date)
 );
 CREATE TABLE IF NOT EXISTS transfers (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -68,7 +77,8 @@ CREATE TABLE IF NOT EXISTS investments (
   name         TEXT NOT NULL,
   provider     TEXT NOT NULL CHECK (provider IN ('yahoo','coingecko','manual')),
   symbol       TEXT NOT NULL DEFAULT '',
-  units        REAL NOT NULL CHECK (units > 0),
+  -- 0 = posición cerrada (todo vendido): se conserva por sus ventas.
+  units        REAL NOT NULL CHECK (units >= 0),
   cost_cents   INTEGER NOT NULL DEFAULT 0,
   manual_price REAL,
   archived     INTEGER NOT NULL DEFAULT 0,
@@ -118,8 +128,9 @@ CREATE TABLE IF NOT EXISTS investment_ops (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   investment_id INTEGER NOT NULL REFERENCES investments(id) ON DELETE CASCADE,
   type          TEXT NOT NULL CHECK (type IN ('compra','venta','ajuste')),
-  units         REAL NOT NULL CHECK (units <> 0),
-  amount_cents  INTEGER NOT NULL CHECK (amount_cents >= 0),
+  -- Un ajuste corrige unidades, lo invertido (amount_cents, con signo) o ambos.
+  units         REAL NOT NULL CHECK (units <> 0 OR type = 'ajuste'),
+  amount_cents  INTEGER NOT NULL CHECK (amount_cents >= 0 OR type = 'ajuste'),
   date          TEXT NOT NULL,
   created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -135,6 +146,8 @@ CREATE TABLE IF NOT EXISTS interest_postings (
   transaction_id INTEGER,
   amount_cents   INTEGER NOT NULL,
   created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+  -- Retención aplicada (%). NULL: apuntes antiguos, hechos en bruto.
+  withholding    REAL,
   PRIMARY KEY (account, month)
 );
 -- Nóminas: solo datos económicos y laborales (nunca DNI ni nº de afiliación).
@@ -222,6 +235,29 @@ fn add_column(conn: &Connection, table: &str, col: &str, ddl: &str) -> rusqlite:
     Ok(())
 }
 
+/// Rehace una tabla con otra definición (`<tabla>_nueva`), todo o nada. Las
+/// claves externas se apagan mientras tanto: si no, al borrar la tabla vieja
+/// se irían en cascada las filas que dependen de ella.
+fn rebuild(conn: &Connection, table: &str, create: &str, cols: &str) -> rusqlite::Result<()> {
+    // Una base muy antigua puede no tener alguna columna: se copian las que haya.
+    let have = columns(conn, table);
+    let cols = cols.split(", ").filter(|c| have.iter().any(|h| h == c)).collect::<Vec<_>>().join(", ");
+    let r = conn.execute_batch(&format!(
+        "PRAGMA foreign_keys = OFF;
+         BEGIN;
+         {create};
+         INSERT INTO {table}_nueva ({cols}) SELECT {cols} FROM {table};
+         DROP TABLE {table};
+         ALTER TABLE {table}_nueva RENAME TO {table};
+         COMMIT;"
+    ));
+    if r.is_err() {
+        let _ = conn.execute_batch("ROLLBACK;");
+    }
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    r
+}
+
 /// Crea lo que falte y migra bases antiguas (p. ej. una importada de la web).
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -238,33 +274,52 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !columns(conn, "account_balances").is_empty() {
         add_column(conn, "account_balances", "apy", "apy REAL NOT NULL DEFAULT 0")?;
         add_column(conn, "account_balances", "sort_order", "sort_order INTEGER NOT NULL DEFAULT 0")?;
+        add_column(conn, "account_balances", "withholding", "withholding REAL NOT NULL DEFAULT 19")?;
+    }
+    if !columns(conn, "interest_postings").is_empty() {
+        add_column(conn, "interest_postings", "withholding", "withholding REAL")?;
     }
     if !columns(conn, "goals").is_empty() {
         add_column(conn, "goals", "deadline", "deadline TEXT")?;
     }
-    // Operaciones de inversión: se añadió el tipo «ajuste» (cuadrar con el
-    // bróker, unidades que pueden ser negativas). SQLite no cambia un CHECK:
-    // se rehace la tabla conservando las filas.
-    let ops_sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'investment_ops'", [], |r| r.get(0)).ok();
-    if ops_sql.is_some_and(|sql| !sql.contains("ajuste")) {
-        conn.execute_batch(
-            "PRAGMA foreign_keys = OFF;
-             BEGIN;
-             CREATE TABLE investment_ops_nueva (
+    // SQLite no cambia un CHECK: las tablas de inversiones con uno antiguo se
+    // rehacen conservando las filas. (Ajustes de unidades o de lo invertido, y
+    // posiciones cerradas con 0 unidades.)
+    let sql_of = |table: &str| -> Option<String> {
+        conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", [table], |r| r.get(0)).ok()
+    };
+    if sql_of("investment_ops").is_some_and(|sql| !sql.contains("units <> 0 OR type = 'ajuste'")) {
+        rebuild(
+            conn,
+            "investment_ops",
+            "CREATE TABLE investment_ops_nueva (
                id            INTEGER PRIMARY KEY AUTOINCREMENT,
                investment_id INTEGER NOT NULL REFERENCES investments(id) ON DELETE CASCADE,
                type          TEXT NOT NULL CHECK (type IN ('compra','venta','ajuste')),
-               units         REAL NOT NULL CHECK (units <> 0),
-               amount_cents  INTEGER NOT NULL CHECK (amount_cents >= 0),
+               units         REAL NOT NULL CHECK (units <> 0 OR type = 'ajuste'),
+               amount_cents  INTEGER NOT NULL CHECK (amount_cents >= 0 OR type = 'ajuste'),
                date          TEXT NOT NULL,
                created_at    TEXT NOT NULL DEFAULT (datetime('now'))
-             );
-             INSERT INTO investment_ops_nueva (id, investment_id, type, units, amount_cents, date, created_at)
-               SELECT id, investment_id, type, units, amount_cents, date, created_at FROM investment_ops;
-             DROP TABLE investment_ops;
-             ALTER TABLE investment_ops_nueva RENAME TO investment_ops;
-             COMMIT;
-             PRAGMA foreign_keys = ON;",
+             )",
+            "id, investment_id, type, units, amount_cents, date, created_at",
+        )?;
+    }
+    if sql_of("investments").is_some_and(|sql| sql.contains("CHECK (units > 0)")) {
+        rebuild(
+            conn,
+            "investments",
+            "CREATE TABLE investments_nueva (
+               id           INTEGER PRIMARY KEY AUTOINCREMENT,
+               name         TEXT NOT NULL,
+               provider     TEXT NOT NULL CHECK (provider IN ('yahoo','coingecko','manual')),
+               symbol       TEXT NOT NULL DEFAULT '',
+               units        REAL NOT NULL CHECK (units >= 0),
+               cost_cents   INTEGER NOT NULL DEFAULT 0,
+               manual_price REAL,
+               archived     INTEGER NOT NULL DEFAULT 0,
+               created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+             )",
+            "id, name, provider, symbol, units, cost_cents, manual_price, archived, created_at",
         )?;
     }
     if !columns(conn, "price_cache").is_empty() {
@@ -382,6 +437,43 @@ mod tests {
         let n: i64 = c.query_row("SELECT COUNT(*) FROM investment_ops", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "conserva las operaciones");
         c.execute("INSERT INTO investment_ops (investment_id, type, units, amount_cents, date) VALUES (1, 'ajuste', -0.01, 0, '2026-02-01')", []).unwrap();
+    }
+
+    /// Base de la versión 2.0.0 (unidades > 0, ajustes sin importe): se rehace
+    /// sin perder posiciones, operaciones ni precios, y admite cerrar una posición.
+    #[test]
+    fn migra_inversiones_de_la_2_0_0() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE investments (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+               provider TEXT NOT NULL CHECK (provider IN ('yahoo','coingecko','manual')), symbol TEXT NOT NULL DEFAULT '',
+               units REAL NOT NULL CHECK (units > 0), cost_cents INTEGER NOT NULL DEFAULT 0, manual_price REAL,
+               archived INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+             CREATE TABLE investment_ops (id INTEGER PRIMARY KEY AUTOINCREMENT, investment_id INTEGER NOT NULL REFERENCES investments(id) ON DELETE CASCADE,
+               type TEXT NOT NULL CHECK (type IN ('compra','venta','ajuste')), units REAL NOT NULL CHECK (units <> 0), amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+               date TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+             CREATE TABLE investment_prices (investment_id INTEGER NOT NULL REFERENCES investments(id) ON DELETE CASCADE, date TEXT NOT NULL, price REAL NOT NULL, PRIMARY KEY (investment_id, date));
+             INSERT INTO investments (id, name, provider, symbol, units, cost_cents) VALUES (7, 'ETF', 'yahoo', 'X.DE', 2.5, 25000);
+             INSERT INTO investment_ops (investment_id, type, units, amount_cents, date) VALUES (7, 'compra', 2.5, 25000, '2026-01-01'), (7, 'ajuste', 0.1, 0, '2026-02-01');
+             INSERT INTO investment_prices VALUES (7, '2026-01-01', 100.0);",
+        )
+        .unwrap();
+        migrate(&c).unwrap();
+        // Otra vez, como al volver a abrir: no hace nada más.
+        migrate(&c).unwrap();
+        let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(n("SELECT COUNT(*) FROM investments WHERE id = 7 AND cost_cents = 25000"), 1);
+        assert_eq!(n("SELECT COUNT(*) FROM investment_ops WHERE investment_id = 7"), 2);
+        assert_eq!(n("SELECT COUNT(*) FROM investment_prices WHERE investment_id = 7"), 1);
+        assert_eq!(n("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(n("PRAGMA foreign_keys"), 1);
+        c.execute("UPDATE investments SET units = 0 WHERE id = 7", []).unwrap();
+        c.execute("INSERT INTO investment_ops (investment_id, type, units, amount_cents, date) VALUES (7, 'ajuste', 0, -100, '2026-03-01')", []).unwrap();
+        assert!(c.execute("INSERT INTO investment_ops (investment_id, type, units, amount_cents, date) VALUES (7, 'compra', 0, 100, '2026-03-01')", []).is_err());
+        // Borrar la inversión sigue borrando lo suyo en cascada.
+        c.execute("DELETE FROM investments WHERE id = 7", []).unwrap();
+        assert_eq!(n("SELECT COUNT(*) FROM investment_ops"), 0);
     }
 
     #[test]

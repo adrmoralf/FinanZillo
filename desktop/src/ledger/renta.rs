@@ -83,7 +83,13 @@ fn savings_half(base: f64) -> f64 {
     apply(SAVINGS, base) / 2.0
 }
 
-/// Reducción por obtención de rendimientos del trabajo (desde 2023).
+/// Con más otras rentas que esto (intereses, ganancias…) no hay reducción por
+/// rendimientos del trabajo ni deducción para salarios bajos.
+const OTHER_INCOME_LIMIT: f64 = 6500.0;
+
+/// Reducción por obtención de rendimientos del trabajo (art. 20 LIRPF, desde
+/// 2023). `net`: íntegros menos cotizaciones, sin restar los 2.000 € de otros
+/// gastos, que no cuentan para este límite.
 pub fn work_reduction(net: f64) -> f64 {
     if net <= 14852.0 {
         7302.0
@@ -123,7 +129,7 @@ pub struct Input {
     /// Meses del año con ingreso de nómina sin su nómina importada.
     pub missing_months: Vec<String>,
     pub interest: f64,
-    /// Se supone retenido el 19 % de los intereses (lo habitual en bancos españoles).
+    /// Lo que el banco retuvo de los intereses antes de abonarlos.
     pub interest_withheld: f64,
     pub gains: f64,
     pub sales: usize,
@@ -169,13 +175,18 @@ pub fn compute(i: &Input) -> Outcome {
     let gross = i.work_gross();
     let other = if gross > 0.0 { 2000.0_f64.min((gross - i.ss).max(0.0)) } else { 0.0 };
     let net = (gross - i.ss - other).max(0.0);
-    let red = if gross > 0.0 { work_reduction(net).min(net) } else { 0.0 };
+    let low_other = i.interest.max(0.0) + i.gains.max(0.0) <= OTHER_INCOME_LIMIT;
+    let red = if gross > 0.0 && low_other { work_reduction(gross - i.ss).min(net) } else { 0.0 };
     let bg = (net - red).max(0.0);
     step("Rendimientos íntegros del trabajo", gross, format!("Lo devengado en tus {} nóminas (la base sujeta a IRPF de cada una).", i.payslips), 0);
     step("− Cotizaciones a la Seguridad Social", -i.ss, "Lo que pagaste a la Seguridad Social: se resta entero.".into(), 0);
     step("− Otros gastos deducibles", -other, "2.000 € fijos que todo trabajador puede restar.".into(), 0);
     step("= Rendimiento neto del trabajo", net, String::new(), 1);
-    step("− Reducción por rendimientos del trabajo", -red, "Reducción para sueldos bajos: 7.302 € hasta 14.852 € de rendimiento neto, que baja hasta desaparecer a partir de 19.747,50 €.".into(), 0);
+    step("− Reducción por rendimientos del trabajo", -red, if low_other {
+        "Reducción para sueldos bajos: 7.302 € si lo cobrado menos cotizaciones no pasa de 14.852 €, y baja hasta desaparecer a partir de 19.747,50 €.".into()
+    } else {
+        "No se aplica: tienes más de 6.500 € de otras rentas (intereses y ganancias).".into()
+    }, 0);
     step("= Base liquidable general", bg, "Sobre esto se aplican las escalas estatal y autonómica.".into(), 1);
 
     // Ahorro: intereses y ganancias (las pérdidas compensan hasta el 25 % de los intereses).
@@ -189,7 +200,7 @@ pub fn compute(i: &Input) -> Outcome {
     }
     if i.interest > 0.0 || i.gains != 0.0 {
         step("Intereses de cuentas", i.interest, "Rendimientos del capital mobiliario: van a la base del ahorro.".into(), 0);
-        step("Ganancias o pérdidas por ventas", i.gains, format!("{} venta(s) de inversiones, con su coste medio.", i.sales), 0);
+        step("Ganancias o pérdidas por ventas", i.gains, format!("{} venta(s) de inversiones. Como pide Hacienda, se venden primero las participaciones más antiguas (FIFO).", i.sales), 0);
         step("= Base liquidable del ahorro", ba, "Tributa aparte, del 19 % al 30 %.".into(), 1);
     }
 
@@ -215,14 +226,14 @@ pub fn compute(i: &Input) -> Outcome {
     if ba > 0.0 {
         step("Cuota del ahorro", q_s, "Escala del ahorro sobre intereses y ganancias.".into(), 0);
     }
-    let smi = if i.year >= 2025 { smi_deduction(gross).min(q_e + q_a) } else { 0.0 };
+    let smi = if i.year >= 2025 && low_other { smi_deduction(gross).min(q_e + q_a) } else { 0.0 };
     if smi > 0.0 {
         step("− Deducción para salarios bajos", -smi, "Deducción para quien cobra cerca del salario mínimo (parámetros de 2025).".into(), 0);
     }
     let tax = (q_e + q_a + q_s - smi).max(0.0);
     step("= Cuota líquida", tax, "Lo que te corresponde pagar de IRPF por el año.".into(), 1);
     let withheld = i.work_withheld + i.interest_withheld;
-    step("− Retenciones ya pagadas", -withheld, format!("IRPF retenido en nóminas ({}) y el 19 % de los intereses ({}), que ya se adelantaron a Hacienda.", eur(i.work_withheld), eur(i.interest_withheld)), 0);
+    step("− Retenciones ya pagadas", -withheld, format!("IRPF retenido en nóminas ({}) y en los intereses ({}), que ya se adelantaron a Hacienda.", eur(i.work_withheld), eur(i.interest_withheld)), 0);
     let result = tax - withheld;
     step(if result > 0.0 { "= A pagar" } else { "= A devolver" }, result.abs(), String::new(), 2);
     o.result = result;
@@ -284,11 +295,7 @@ impl Core {
             .filter(|m| m.starts_with(&y) && m.as_str() < &today[..7])
             .map(|m| crate::util::month_label(&m))
             .collect();
-        let interest: i64 = self
-            .conn
-            .query_row("SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE type = 'ingreso' AND source = 'intereses' AND substr(date, 1, 4) = ?", [&y], |r| r.get(0))
-            .unwrap_or(0);
-        let interest = interest as f64 / 100.0;
+        let (interest, interest_withheld) = self.interest_year(&y);
         let (gains, sales) = self.realized_gains_year(year);
         Input {
             year,
@@ -300,13 +307,41 @@ impl Core {
             payslips: n,
             missing_months: missing,
             interest,
-            interest_withheld: (interest * 0.19 * 100.0).round() / 100.0,
+            interest_withheld,
             gains,
             sales,
         }
     }
 
-    /// Ganancia realizada (coste medio) de las ventas hechas en `year`.
+    /// Intereses brutos del año y lo que el banco retuvo de ellos (euros).
+    /// Lo apuntado es neto desde que se guarda la retención; los apuntes
+    /// antiguos eran brutos, salvo que se cuadraran a mano con el banco.
+    fn interest_year(&self, year: &str) -> (f64, f64) {
+        let rows: Vec<(i64, Option<i64>, Option<f64>)> = self
+            .conn
+            .prepare(
+                "SELECT t.amount_cents, p.amount_cents, p.withholding FROM transactions t
+                 LEFT JOIN interest_postings p ON p.transaction_id = t.id
+                 WHERE t.type = 'ingreso' AND t.source = 'intereses' AND substr(t.date, 1, 4) = ?",
+            )
+            .and_then(|mut st| st.query_map([year], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        let (mut gross, mut withheld) = (0.0, 0.0);
+        for (amount, posted, w) in rows {
+            let a = amount as f64 / 100.0;
+            let g = match w {
+                Some(w) => a / (1.0 - w / 100.0),
+                None if posted.is_some_and(|p| p != amount) => a / 0.81,
+                None => a,
+            };
+            gross += g;
+            withheld += g * w.unwrap_or(19.0) / 100.0;
+        }
+        let r2 = |v: f64| (v * 100.0).round() / 100.0;
+        (r2(gross), r2(withheld))
+    }
+
+    /// Ganancia (FIFO) de las ventas hechas en `year` y cuántas son.
     fn realized_gains_year(&self, year: i32) -> (f64, usize) {
         let ids: Vec<i64> = self
             .conn
@@ -317,23 +352,9 @@ impl Core {
         let (mut gain, mut sales) = (0i64, 0usize);
         for id in ids {
             let Ok(rep) = self.replay_ops(id) else { continue };
-            let (mut units, mut cost) = (0.0f64, 0i64);
-            for op in &rep.ops {
-                if op.ty == "compra" {
-                    units += op.units;
-                    cost += op.amount_cents;
-                } else if op.ty == "ajuste" {
-                    units += op.units;
-                } else {
-                    let avg = if units > 0.0 { cost as f64 / units } else { 0.0 };
-                    let out = (avg * op.units).round() as i64;
-                    if op.date.starts_with(&y) {
-                        gain += op.amount_cents - out;
-                        sales += 1;
-                    }
-                    units -= op.units;
-                    cost -= out;
-                }
+            for s in rep.sales.iter().filter(|s| s.date.starts_with(&y)) {
+                gain += s.gain_cents;
+                sales += 1;
             }
         }
         (gain as f64 / 100.0, sales)
@@ -358,6 +379,43 @@ mod tests {
         assert_eq!(work_reduction(25000.0), 0.0);
         assert_eq!(smi_deduction(15000.0), 340.0);
         assert_eq!(smi_deduction(19000.0), 0.0);
+    }
+
+    /// La reducción mira íntegros − cotizaciones, sin los 2.000 € de otros
+    /// gastos (calculado a mano, Madrid, un pagador).
+    #[test]
+    fn reduccion_por_trabajo() {
+        let tax = |gross: f64, ss: f64, interest: f64| {
+            compute(&Input { year: 2026, region: "madrid".into(), age: "menos35".into(), payers: vec![("E".into(), gross)], ss, interest, payslips: 12, ..Default::default() }).tax
+        };
+        for (gross, ss, expected) in [(18000.0, 1161.0, 893.80), (20000.0, 1290.0, 1885.90), (21000.0, 1354.5, 2340.35), (23000.0, 1483.5, 2802.21)] {
+            let t = tax(gross, ss, 0.0);
+            assert!((t - expected).abs() < 0.02, "{gross}: {t} en vez de {expected}");
+        }
+        // Con más de 6.500 € de intereses se pierde la reducción entera.
+        assert!(tax(18000.0, 1161.0, 6501.0) - tax(18000.0, 1161.0, 6500.0) > 500.0);
+    }
+
+    #[test]
+    fn ganancias_con_fifo_aunque_se_cierre_la_posicion() {
+        let mut c = Core::new(crate::db::new_memory().unwrap());
+        let id = c.save_investment(None, "ETF", "manual", "", 10.0, 100000, Some(210.0)).unwrap();
+        c.conn.execute("UPDATE investment_ops SET date = '2025-01-10'", []).unwrap();
+        c.add_op(id, "compra", 10.0, 200000, "2025-02-01").unwrap();
+        c.add_op(id, "venta", 10.0, 210000, "2025-12-01").unwrap();
+        assert_eq!(c.realized_gains_year(2025), (1100.0, 1));
+        c.add_op(id, "venta", 10.0, 210000, "2026-01-15").unwrap();
+        assert_eq!(c.realized_gains_year(2026), (100.0, 1), "vendida entera, la ganancia sigue contando");
+    }
+
+    #[test]
+    fn intereses_brutos_y_retencion() {
+        let mut c = Core::new(crate::db::new_memory().unwrap());
+        c.save_account("R", 1000000, "2025-01-01", 3.0).unwrap();
+        let net: i64 = c.conn.query_row("SELECT SUM(amount_cents) FROM transactions WHERE date LIKE '2025%'", [], |r| r.get(0)).unwrap();
+        let (gross, held) = c.interest_year("2025");
+        assert!((gross - held - net as f64 / 100.0).abs() < 0.02, "bruto − retenido = lo abonado");
+        assert!((held / gross - 0.19).abs() < 0.001);
     }
 
     #[test]

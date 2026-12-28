@@ -94,13 +94,19 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
             ui.checkbox(&mut ws.privacy, "Ocultar importes (Ctrl+H)");
         });
 
-        section(ui, "Copias de seguridad", "Cada día se guarda una copia cifrada (se conservan las 30 últimas). Puedes añadir una carpeta externa, por ejemplo de OneDrive.");
+        section(ui, "Copias de seguridad", "Se guarda una copia cifrada por día, que se pone al día mientras usas la app (quedan las 30 últimas). Puedes añadir una carpeta externa, por ejemplo de OneDrive.");
         ui.label(RichText::new(store::backups_dir().display().to_string()).font(theme::mono(12.0)).color(pal.ink2));
         let ext = ws.core.setting("backup_dir").unwrap_or_default();
         ui.horizontal(|ui| {
             ui.label("Carpeta externa:");
             ui.label(RichText::new(if ext.is_empty() { "ninguna".into() } else { ext.clone() }).font(theme::mono(12.0)).color(pal.ink2));
         });
+        if let Some(e) = &ws.backup_error {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(ic::WARNING).font(theme::icon(15.0)).color(pal.critical));
+                ui.label(RichText::new(format!("La última copia ha fallado en {e}")).color(pal.critical));
+            });
+        }
         ui.horizontal(|ui| {
             if w::button(ui, Some(ic::FOLDER_OPEN), "Elegir carpeta externa…", Kind::Secondary).clicked() {
                 if let Some(d) = rfd::FileDialog::new().pick_folder() {
@@ -114,8 +120,11 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
             }
             if w::button(ui, Some(ic::FLOPPY_DISK), "Guardar una copia ahora…", Kind::Secondary).clicked() {
                 if let Some(path) = rfd::FileDialog::new().set_file_name(format!("finanzillo-{}.fzl", crate::util::today_str())).save_file() {
-                    ws.save_now();
-                    let r = std::fs::copy(store::data_file(), &path).map(|_| ()).map_err(|e| e.to_string());
+                    let r = if ws.save_now() {
+                        std::fs::copy(store::data_file(), &path).map(|_| ()).map_err(|e| e.to_string())
+                    } else {
+                        Err("No se ha hecho la copia: los últimos cambios no se pueden guardar".into())
+                    };
                     ws.report(r, Some("Copia guardada (cifrada con tu contraseña)"));
                 }
             }
@@ -136,7 +145,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                 if let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv", "txt"]).pick_file() {
                     match std::fs::read(&path) {
                         Ok(bytes) => {
-                            let text = String::from_utf8(bytes.clone()).unwrap_or_else(|_| bytes.iter().map(|b| *b as char).collect());
+                            let text = String::from_utf8(bytes.clone()).unwrap_or_else(|_| bytes.iter().map(|b| if *b == 0x80 { '€' } else { *b as char }).collect());
                             let rows = csv::parse(&text);
                             if rows.len() < 2 {
                                 ws.toast("El archivo no tiene datos (hace falta cabecera y filas)", true);
@@ -168,7 +177,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                 if let Some(path) = dlg.pick_file() {
                     ws.modal = Modal::Confirm {
                         title: "¿Sustituir todos los datos?".into(),
-                        body: format!("Se reemplazará todo lo que hay en la app por el contenido de {}. Lo actual se pierde (salvo en las copias diarias).", path.display()),
+                        body: format!("Se reemplazará todo lo que hay en la app por el contenido de {}. Antes se guarda una copia de lo actual en la carpeta de copias.", path.display()),
                         button: "Sustituir".into(),
                         action: Confirm::ReimportWeb(path),
                     };

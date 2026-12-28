@@ -45,10 +45,49 @@ fn dump(args: &[String]) -> Result<(), String> {
         "year": {"ingresos_cents": year.ingresos_cents, "gastos_cents": year.gastos_cents},
         "networth": {"points": nw.len(), "last_total": nw.last().map(|p| p.total()), "first_date": nw.first().map(|p| p.date.clone())},
         "suggestions": core.recurring_suggestions().len(),
-        "transactions": core.transactions(&ledger::TxFilter { limit: 5000, ..Default::default() }).total_count,
+        "transactions": core.transactions(&ledger::TxFilter { limit: 1, ..Default::default() }).total_count,
     });
     println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
     Ok(())
+}
+
+/// Trae al frente la ventana de FinanZillo ya abierta. `false` si no aparece.
+#[cfg(windows)]
+fn bring_to_front() -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowTextW, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    use windows::core::BOOL;
+
+    unsafe extern "system" fn each(h: HWND, found: LPARAM) -> BOOL {
+        let (mut title, mut class) = ([0u16; 128], [0u16; 64]);
+        // SAFETY: `h` lo da Windows en esta llamada y los búferes son locales.
+        let (t, c, visible) = unsafe { (GetWindowTextW(h, &mut title), GetClassNameW(h, &mut class), IsWindowVisible(h).as_bool()) };
+        let (t, c) = (String::from_utf16_lossy(&title[..t.max(0) as usize]), String::from_utf16_lossy(&class[..c.max(0) as usize]));
+        // La clase descarta una carpeta «FinanZillo» abierta en el Explorador.
+        if visible && c == "Window Class" && (t == "FinanZillo" || t.starts_with("FinanZillo — ")) {
+            // SAFETY: `found` apunta a la variable local de `bring_to_front`, viva durante la enumeración.
+            unsafe { *(found.0 as *mut HWND) = h };
+            return false.into();
+        }
+        true.into()
+    }
+    let mut found = HWND::default();
+    // SAFETY: la función de vuelta solo escribe en `found`, que vive más que la llamada.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut HWND as isize));
+        if found.is_invalid() {
+            return false;
+        }
+        if IsIconic(found).as_bool() {
+            let _ = ShowWindow(found, SW_RESTORE);
+        }
+        SetForegroundWindow(found).as_bool()
+    }
+}
+
+#[cfg(not(windows))]
+fn bring_to_front() -> bool {
+    false
 }
 
 fn main() {
@@ -95,6 +134,20 @@ faltan: {:?}", if r.source.is_empty() { "desconocido" } else { &r.source }, r.dr
         }
         return;
     }
+    // Hasta cerrar la app, nadie más abre estos datos.
+    let _instance = match store::lock_instance() {
+        store::Instance::AlreadyOpen => {
+            if !bring_to_front() {
+                let _ = rfd::MessageDialog::new()
+                    .set_title("FinanZillo")
+                    .set_description("FinanZillo ya está abierto: usa esa ventana.")
+                    .set_level(rfd::MessageLevel::Info)
+                    .show();
+            }
+            return;
+        }
+        only => only,
+    };
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("FinanZillo")

@@ -4,7 +4,7 @@
 use egui::{Align, Layout, RichText, Ui, vec2};
 use egui_phosphor::light as ic;
 
-use crate::ledger::payroll::{self, Payslip};
+use crate::ledger::payroll::{self, LinkTo, Payslip};
 use crate::nomina::{self, Draft, KINDS, Line, Side, pdf::Page};
 use crate::ui::charts;
 use crate::ui::forms::{Confirm, Modal};
@@ -139,8 +139,20 @@ pub struct ImportItem {
     source: String,
     form: PayForm,
     id: Option<i64>,
+    /// La misma nómina ya guardada (se recalcula al editar los datos).
     dup: Option<i64>,
+    /// Repetida dentro de esta misma tanda.
+    repeated: bool,
     include: bool,
+    link: LinkTo,
+}
+
+impl ImportItem {
+    /// Lo que la identifica: empresa, periodo y tipo.
+    fn key(&self) -> (String, String, String, usize) {
+        let d = self.form.to_draft();
+        (d.employer.to_lowercase(), d.period_from, d.period_to, self.form.kind)
+    }
 }
 
 pub struct ImportState {
@@ -177,6 +189,8 @@ pub fn import_files(ws: &mut Workspace, paths: Vec<std::path::PathBuf>) {
                         source: r.source,
                         page: Some(r.page),
                         id: None,
+                        repeated: false,
+                        link: LinkTo::Auto,
                     });
                 }
             }
@@ -185,6 +199,14 @@ pub fn import_files(ws: &mut Workspace, paths: Vec<std::path::PathBuf>) {
     }
     // Por fecha, como se van a ver.
     items.sort_by(|a, b| a.form.period_to.cmp(&b.form.period_to).then(a.form.period_from.cmp(&b.form.period_from)));
+    // El mismo PDF elegido dos veces: la segunda copia no se guarda.
+    let mut seen = Vec::new();
+    for it in &mut items {
+        let key = it.key();
+        it.repeated = !key.1.is_empty() && seen.contains(&key);
+        it.include &= !it.repeated;
+        seen.push(key);
+    }
     if items.is_empty() {
         ws.toast(if errors.is_empty() { "No se encontró ninguna nómina".to_string() } else { errors.join(" · ") }, true);
         return;
@@ -195,7 +217,7 @@ pub fn import_files(ws: &mut Workspace, paths: Vec<std::path::PathBuf>) {
 pub fn manual(ws: &mut Workspace) {
     let d = Draft { kind: "mensual".into(), ..Default::default() };
     ws.modal = Modal::PayrollImport(Box::new(ImportState {
-        items: vec![ImportItem { label: "Nómina a mano".into(), page: None, source: "manual".into(), form: PayForm::from_draft(&d), id: None, dup: None, include: true }],
+        items: vec![ImportItem { label: "Nómina a mano".into(), page: None, source: "manual".into(), form: PayForm::from_draft(&d), id: None, dup: None, repeated: false, include: true, link: LinkTo::Auto }],
         sel: 0,
         account: ws.core.default_account(),
         error: String::new(),
@@ -204,7 +226,7 @@ pub fn manual(ws: &mut Workspace) {
 
 pub fn edit(ws: &mut Workspace, p: &Payslip) {
     ws.modal = Modal::PayrollImport(Box::new(ImportState {
-        items: vec![ImportItem { label: "Editar nómina".into(), page: None, source: p.source.clone(), form: PayForm::from_draft(&p.d), id: Some(p.id), dup: None, include: true }],
+        items: vec![ImportItem { label: "Editar nómina".into(), page: None, source: p.source.clone(), form: PayForm::from_draft(&p.d), id: Some(p.id), dup: None, repeated: false, include: true, link: LinkTo::Auto }],
         sel: 0,
         account: ws.core.default_account(),
         error: String::new(),
@@ -221,6 +243,7 @@ enum Status {
     Ready,
     New,
     Duplicate,
+    Repeated,
     Missing(String),
 }
 
@@ -229,6 +252,8 @@ fn status(it: &ImportItem) -> Status {
     let miss = d.missing();
     if !miss.is_empty() {
         Status::Missing(miss.join(", "))
+    } else if it.repeated {
+        Status::Repeated
     } else if it.dup.is_some() && it.id.is_none() {
         Status::Duplicate
     } else if it.source.is_empty() && it.page.is_some() {
@@ -248,6 +273,10 @@ pub fn import_body(ws: &mut Workspace, ui: &mut Ui, st: &mut ImportState) -> boo
         ui.label(RichText::new(&st.error).color(pal.critical));
     }
     ui.add_space(10.0);
+    // Mientras se corrigen empresa o periodo puede pasar a ser una ya guardada.
+    for it in st.items.iter_mut().filter(|it| it.id.is_none()) {
+        it.dup = ws.core.payslip_duplicate(&it.form.to_draft());
+    }
     let multi = st.items.len() > 1;
     ui.horizontal_top(|ui| {
         if multi {
@@ -266,10 +295,13 @@ pub fn import_body(ws: &mut Workspace, ui: &mut Ui, st: &mut ImportState) -> boo
                                     let title = if d.period_to.len() >= 7 { util::month_label(&d.period_to[..7]) } else { it.label.clone() };
                                     let kind = KINDS[it.form.kind].1;
                                     ui.label(RichText::new(if it.form.kind == 0 { title } else { format!("{title} · {kind}") }).font(theme::medium(13.5)));
+                                    let doubt = matches!(stt, Status::Ready) && it.link == LinkTo::Auto && ws.core.payslip_similar(it.id.or(it.dup), &d).is_some();
                                     let (txt, col) = match &stt {
-                                        Status::Ready => (format!("Lista · {}", util::eur(d.net_cents)), pal.positive),
+                                        Status::Ready if doubt => (format!("¿Qué ingreso es? · {}", w::hide(util::eur(d.net_cents), ws.privacy)), pal.signal),
+                                        Status::Ready => (format!("Lista · {}", w::hide(util::eur(d.net_cents), ws.privacy)), pal.positive),
                                         Status::New => ("Formato nuevo: revisa".to_string(), pal.signal),
                                         Status::Duplicate => ("Ya importada".to_string(), pal.muted),
+                                        Status::Repeated => ("Repetida en esta tanda".to_string(), pal.muted),
                                         Status::Missing(m) => (format!("Falta: {m}"), pal.critical),
                                     };
                                     ui.label(RichText::new(txt).font(theme::ui_font(11.5)).color(col));
@@ -288,6 +320,7 @@ pub fn import_body(ws: &mut Workspace, ui: &mut Ui, st: &mut ImportState) -> boo
         ui.vertical(|ui| {
             let Some(it) = st.items.get_mut(st.sel) else { return };
             editor(ui, it);
+            link_row(ws, ui, it);
         });
     });
     ui.add_space(10.0);
@@ -295,9 +328,9 @@ pub fn import_body(ws: &mut Workspace, ui: &mut Ui, st: &mut ImportState) -> boo
     ui.add_space(8.0);
     let mut save = false;
     let mut cancel = false;
-    let n_ok = st.items.iter().filter(|it| it.include && matches!(status(it), Status::Ready | Status::New | Status::Duplicate)).count();
+    let n_ok = st.items.iter().filter(|it| it.include && !matches!(status(it), Status::Missing(_))).count();
     ui.horizontal(|ui| {
-        ui.label("Cuenta del ingreso si hay que crearlo:");
+        ui.label("Cuenta si hay que crear el ingreso:");
         let mut opts: Vec<(String, String)> = ws.account_names().into_iter().map(|a| (a.clone(), a)).collect();
         opts.insert(0, (String::new(), "(sin cuenta)".into()));
         w::select(ui, "nom_cuenta", &mut st.account, &opts, 180.0);
@@ -322,15 +355,35 @@ pub fn import_body(ws: &mut Workspace, ui: &mut Ui, st: &mut ImportState) -> boo
         let mut learned = 0;
         let mut errors = Vec::new();
         let account = st.account.clone();
-        for it in st.items.iter().filter(|it| it.include) {
+        // Primero las que casan mejor con un ingreso, para que ninguna se
+        // quede con el de otra.
+        let mut order: Vec<(i64, usize)> = Vec::new();
+        for (i, it) in st.items.iter().enumerate().filter(|(_, it)| it.include) {
             let d = it.form.to_draft();
-            if !d.missing().is_empty() {
-                continue;
+            if d.missing().is_empty() {
+                let diff = match it.link {
+                    LinkTo::Auto => ws.core.payslip_match(it.id.or(it.dup), &d).map_or(i64::MAX, |t| (t.amount_cents - d.net_cents).abs()),
+                    _ => -1,
+                };
+                order.push((diff, i));
             }
+        }
+        order.sort();
+        let mut done = Vec::new();
+        for (_, i) in order {
+            let it = &st.items[i];
+            let d = it.form.to_draft();
             let source = if it.source.is_empty() { "aprendido".to_string() } else { it.source.clone() };
-            match ws.core.save_payslip(it.id.or(it.dup), &d, &source, &account) {
-                Ok(_) => saved += 1,
-                Err(e) => errors.push(e),
+            let id = it.id.or_else(|| ws.core.payslip_duplicate(&d).filter(|_| it.dup.is_some() || it.repeated));
+            match ws.core.save_payslip(id, &d, &source, &account, it.link) {
+                Ok(_) => {
+                    saved += 1;
+                    done.push(i);
+                }
+                Err(e) => {
+                    errors.push(if multi { format!("{}: {e}", it.label) } else { e });
+                    continue;
+                }
             }
             // Formato nuevo: aprender de lo que se ha rellenado.
             if it.source.is_empty() {
@@ -344,7 +397,13 @@ pub fn import_body(ws: &mut Workspace, ui: &mut Ui, st: &mut ImportState) -> boo
             }
         }
         if !errors.is_empty() {
-            st.error = errors.join(" · ");
+            // Las guardadas salen de la lista: quedan solo las que fallaron.
+            done.sort();
+            for i in done.into_iter().rev() {
+                st.items.remove(i);
+            }
+            st.sel = 0;
+            st.error = if saved > 0 { format!("Guardadas {saved}. Faltan: {}", errors.join(" · ")) } else { errors.join(" · ") };
             return true;
         }
         let mut msg = if saved == 1 { "Nómina guardada".to_string() } else { format!("{saved} nóminas guardadas") };
@@ -357,6 +416,60 @@ pub fn import_body(ws: &mut Workspace, ui: &mut Ui, st: &mut ImportState) -> boo
     true
 }
 
+/// Con qué ingreso se vincula la nómina: se ve antes de guardar y se puede cambiar.
+fn link_row(ws: &Workspace, ui: &mut Ui, it: &mut ImportItem) {
+    let pal = p();
+    let d = it.form.to_draft();
+    if util::parse_date(&d.pay_date).is_none() || d.net_cents <= 0 {
+        return;
+    }
+    let id = it.id.or(it.dup);
+    let money = |c: i64| w::hide(util::eur(c), ws.privacy);
+    let name = |t: &crate::ledger::Tx| {
+        let what = if t.note.is_empty() { &t.category_name } else { &t.note };
+        format!("{what} · {} · {}", util::date_label(&t.date), money(t.amount_cents))
+    };
+    let auto = ws.core.payslip_match(id, &d);
+    let candidates = ws.core.payslip_candidates(id, &d);
+    if matches!(it.link, LinkTo::Tx(t) if !candidates.iter().any(|c| c.id == t)) {
+        it.link = LinkTo::Auto;
+    }
+    let mut opts = vec![(LinkTo::Auto, match &auto {
+        Some(t) => format!("Automático: {}", name(t)),
+        None => "Automático: crear el ingreso".to_string(),
+    })];
+    if auto.is_some() {
+        opts.push((LinkTo::New, "Crear un ingreso nuevo".into()));
+    }
+    opts.extend(candidates.iter().filter(|c| auto.as_ref().is_none_or(|a| a.id != c.id)).map(|c| (LinkTo::Tx(c.id), name(c))));
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Ingreso en Movimientos").font(theme::medium(12.5)));
+        w::select(ui, "nom_ingreso", &mut it.link, &opts, 420.0);
+    });
+    let target = match it.link {
+        LinkTo::Auto => auto,
+        LinkTo::New => None,
+        LinkTo::Tx(t) => candidates.into_iter().find(|c| c.id == t),
+    };
+    if target.is_none() && it.link == LinkTo::Auto {
+        if let Some(t) = ws.core.payslip_similar(id, &d) {
+            ui.label(
+                RichText::new(format!("Ya hay un ingreso de Nómina de {} el {}. Si es este cobro, elígelo arriba; si no, se creará otro de {}.", money(t.amount_cents), util::date_label(&t.date), money(d.net_cents)))
+                    .font(theme::ui_font(11.5))
+                    .color(pal.signal),
+            );
+            return;
+        }
+    }
+    let hint = match target {
+        Some(t) if t.amount_cents != d.net_cents => format!("Su importe pasará de {} a {}, el líquido de la nómina.", money(t.amount_cents), money(d.net_cents)),
+        Some(_) => "El importe ya coincide: solo se vincula.".into(),
+        None => format!("Se creará un ingreso de {} el {}.", money(d.net_cents), util::date_label(&d.pay_date)),
+    };
+    ui.label(RichText::new(hint).font(theme::ui_font(11.5)).color(pal.muted));
+}
+
 fn editor(ui: &mut Ui, it: &mut ImportItem) {
     let pal = p();
     let f = &mut it.form;
@@ -367,10 +480,10 @@ fn editor(ui: &mut Ui, it: &mut ImportItem) {
         });
         ui.add_space(6.0);
     } else if it.dup.is_some() && it.id.is_none() {
-        ui.label(RichText::new("Esta nómina ya estaba importada. Si la marcas, se sustituye por esta lectura.").color(pal.muted));
+        ui.label(RichText::new("Esta nómina ya estaba guardada. Si la guardas, se sustituye por estos datos.").color(pal.signal));
         ui.add_space(6.0);
     }
-    egui::ScrollArea::vertical().id_salt("nom_editor").max_height(470.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("nom_editor").max_height(415.0).show(ui, |ui| {
         // Filas de dos campos con rótulos de ancho fijo: todo alineado.
         let lab = |ui: &mut Ui, t: &str, strong: bool| {
             let rt = RichText::new(t).font(if strong { theme::medium(12.5) } else { theme::ui_font(12.5) }).color(if strong { pal.ink } else { pal.ink2 });
@@ -502,7 +615,7 @@ pub fn detail_body(ws: &mut Workspace, ui: &mut Ui, id: i64) -> bool {
                         ui.label(RichText::new(w::hide(util::fmt_num(l.amount_cents), privacy)).font(theme::mono(13.0)).color(color));
                         let mut extra = Vec::new();
                         if l.qty > 0.0 && l.price_cents > 0 {
-                            extra.push(format!("{} × {}", util::fmt_num((l.qty * 100.0) as i64), util::fmt_num(l.price_cents)));
+                            extra.push(format!("{} × {}", util::fmt_num((l.qty * 100.0).round() as i64), util::fmt_num(l.price_cents)));
                         }
                         if l.base_cents > 0 {
                             extra.push(format!("base {}", util::fmt_num(l.base_cents)));

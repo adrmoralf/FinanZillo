@@ -127,7 +127,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                                 amount: util::fmt_num(s.amount_cents).replace('.', ""),
                                 note: s.note.clone(),
                                 cat: s.category_id,
-                                account: ws.core.default_account(),
+                                account: if s.account.is_empty() { ws.core.default_account() } else { s.account.clone() },
                                 from: String::new(),
                                 to: String::new(),
                                 inv: None,

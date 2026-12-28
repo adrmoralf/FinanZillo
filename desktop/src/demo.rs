@@ -220,6 +220,8 @@ pub fn build() -> Result<Core, String> {
         let input = TxInput { ty: "gasto".into(), amount_cents: cents, category_id: cat(&core, catn, "gasto"), note: name.into(), account: acc.into(), ..Default::default() };
         core.create_template(name, &input)?;
     }
+    // Las nóminas del año las apuntó su recurrente: la real las cuadra.
+    core.conn.execute("UPDATE transactions SET source = 'recurrente' WHERE note = 'Nómina' AND type = 'ingreso'", []).map_err(|e| e.to_string())?;
     // Nóminas ficticias: una por cada ingreso de nómina (se paga el día 1 la
     // del mes anterior). En enero sube el salario base, para ver «cambios».
     let pagos: Vec<String> = {
@@ -229,7 +231,7 @@ pub fn build() -> Result<Core, String> {
     for pay in pagos {
         let worked = util::add_months(&pay[..7], -1);
         let d = demo_payslip(&worked, &pay);
-        core.save_payslip(None, &d, "tabla", "Banco Principal")?;
+        core.save_payslip(None, &d, "tabla", "Banco Principal", crate::ledger::payroll::LinkTo::Auto)?;
     }
     core.apply_pending();
     Ok(core)
@@ -298,6 +300,9 @@ mod tests {
     #[test]
     fn demo_coherente() {
         let c = super::build().unwrap();
+        // Una nómina por mes, no el recurrente y además la nómina.
+        let doubles: i64 = c.conn.query_row("SELECT COUNT(*) FROM (SELECT 1 FROM transactions WHERE type = 'ingreso' AND category_id = (SELECT id FROM categories WHERE name = 'Nómina') GROUP BY substr(date, 1, 7) HAVING COUNT(*) > 1)", [], |r| r.get(0)).unwrap();
+        assert_eq!(doubles, 0);
         let n = c.transactions(&crate::ledger::TxFilter { limit: 5000, ..Default::default() }).total_count;
         assert!(n > 300, "pocos movimientos: {n}");
         let s = c.summary(&crate::util::add_months(&crate::util::current_month(), -1));

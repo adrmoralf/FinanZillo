@@ -24,17 +24,31 @@ fn browser() -> Option<PathBuf> {
 
 pub(crate) fn html_to_pdf(html: &str, out: &Path) -> Result<(), String> {
     let exe = browser().ok_or("No encuentro Edge ni Chrome para generar el PDF; exporta en HTML e imprímelo")?;
-    let tmp = std::env::temp_dir().join(format!("finanzillo-informe-{}.html", std::process::id()));
+    // Todo lo intermedio (el informe va en claro) en una carpeta que se borra al acabar.
+    let dir = std::env::temp_dir().join(format!("finanzillo-pdf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let r = print(&exe, html, &dir, out);
+    // El navegador puede tardar un poco en soltar su perfil.
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    r
+}
+
+fn print(exe: &Path, html: &str, dir: &Path, out: &Path) -> Result<(), String> {
+    let (tmp, pdf) = (dir.join("informe.html"), dir.join("informe.pdf"));
     std::fs::write(&tmp, html).map_err(|e| e.to_string())?;
-    let profile = std::env::temp_dir().join("finanzillo-pdf-perfil");
     let url = format!("file:///{}", tmp.display().to_string().replace('\\', "/"));
     let mut cmd = std::process::Command::new(exe);
     cmd.args([
         "--headless=new",
         "--disable-gpu",
         "--no-pdf-header-footer",
-        &format!("--user-data-dir={}", profile.display()),
-        &format!("--print-to-pdf={}", out.display()),
+        &format!("--user-data-dir={}", dir.join("perfil").display()),
+        &format!("--print-to-pdf={}", pdf.display()),
         &url,
     ]);
     #[cfg(windows)]
@@ -42,39 +56,46 @@ pub(crate) fn html_to_pdf(html: &str, out: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let status = cmd.status().map_err(|e| e.to_string());
-    // El informe en claro solo vive lo justo en la carpeta temporal.
-    let _ = std::fs::remove_file(&tmp);
-    let status = status?;
-    if !status.success() || !out.is_file() {
-        return Err("El navegador no pudo generar el PDF".into());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    let ok = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status.success(),
+            None if start.elapsed().as_secs() > 60 => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    };
+    if !ok || !pdf.is_file() {
+        return Err("El navegador no pudo generar el PDF: prueba a exportar en HTML e imprimirlo".into());
     }
-    Ok(())
+    std::fs::copy(&pdf, out).map(|_| ()).map_err(|e| format!("No se pudo guardar el PDF: {e}"))
 }
 
 pub fn show(ws: &mut Workspace, ui: &mut Ui) {
     let pal = p();
     let privacy = ws.privacy;
-    let month = ws.views.informe_month.clone().unwrap_or_else(|| ws.month.clone());
+    let month = ws.month.clone();
     let rep = ws.core.report(&month);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Informe").font(theme::wide(22.0)));
         ui.add_space(12.0);
         if w::icon_button(ui, ic::CARET_LEFT, "Mes anterior").clicked() {
-            ws.views.informe_month = Some(util::add_months(&month, -1));
+            ws.month = util::add_months(&month, -1);
         }
         ui.label(RichText::new(util::cap(&util::month_label(&month))).font(theme::medium(15.0)).color(pal.ink2));
         if w::icon_button(ui, ic::CARET_RIGHT, "Mes siguiente").clicked() {
-            ws.views.informe_month = Some(util::add_months(&month, 1));
+            ws.month = util::add_months(&month, 1);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let name = format!("informe-finanzillo-{month}");
-            if w::button_ex(ui, Some(ic::FILE_PDF), "Exportar PDF", Kind::Primary, true, true).clicked() {
+            let busy = ws.pdf_rx.is_some();
+            if w::button_ex(ui, Some(ic::FILE_PDF), if busy { "Generando PDF…" } else { "Exportar PDF" }, Kind::Primary, true, !busy).clicked() {
                 if let Some(path) = rfd::FileDialog::new().set_file_name(format!("{name}.pdf")).add_filter("PDF", &["pdf"]).save_file() {
-                    let r = html_to_pdf(&rep.html(), &path);
-                    if ws.report(r, Some("PDF guardado")).is_some() {
-                        let _ = std::process::Command::new("explorer").arg(&path).spawn();
-                    }
+                    ws.export_pdf(rep.html(), path);
                 }
             }
             if w::button(ui, Some(ic::FILE_HTML), "HTML", Kind::Secondary).clicked() {

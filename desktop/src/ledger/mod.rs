@@ -93,7 +93,7 @@ pub struct Transfer {
     pub date: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TxFilter {
     pub month: Option<String>,
     pub from: Option<String>,
@@ -205,9 +205,43 @@ fn clean_account(s: &str) -> String {
     s.trim().chars().take(60).collect()
 }
 
+/// Función SQL `fz_fold(texto)`: minúsculas y sin tildes, para las búsquedas.
+fn register_functions(conn: &Connection) {
+    use rusqlite::functions::FunctionFlags;
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    let _ = conn.create_scalar_function("fz_fold", 1, flags, |ctx| Ok(util::fold(&ctx.get::<Option<String>>(0)?.unwrap_or_default())));
+}
+
 impl Core {
     pub fn new(conn: Connection) -> Self {
+        register_functions(&conn);
         Core { conn, version: 1 }
+    }
+
+    /// Cambia todos los datos por los de otra base (importar una base entera).
+    pub fn replace_all(&mut self, conn: Connection) {
+        register_functions(&conn);
+        self.conn = conn;
+        self.touch();
+    }
+
+    /// Todo o nada: si algo falla a mitad, no queda nada a medias.
+    pub(crate) fn atomic<T>(&mut self, f: impl FnOnce(&mut Core) -> R<T>) -> R<T> {
+        // Ya dentro de otra transacción: manda la de fuera.
+        if !self.conn.is_autocommit() {
+            return f(self);
+        }
+        self.conn.execute_batch("BEGIN").e()?;
+        match f(self) {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT").e()?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     pub fn touch(&mut self) {
@@ -247,13 +281,24 @@ impl Core {
         if cents < 0 {
             return err("Presupuesto no válido");
         }
+        let old = self.global_budget_cents();
         self.set_setting("global_budget_cents", &cents.to_string())?;
-        self.record_budget_history(0, cents)
+        self.record_budget_history(0, old, cents)
     }
 
     // ---------- presupuestos con historial ----------
 
-    fn record_budget_history(&mut self, category_id: i64, cents: i64) -> R<()> {
+    fn record_budget_history(&mut self, category_id: i64, old: i64, cents: i64) -> R<()> {
+        // Presupuesto de antes de llevar historial: vale para los meses pasados.
+        if old > 0 {
+            self.conn
+                .execute(
+                    "INSERT INTO budget_history (category_id, month, budget_cents)
+                     SELECT ?1, '2000-01', ?2 WHERE NOT EXISTS (SELECT 1 FROM budget_history WHERE category_id = ?1)",
+                    params![category_id, old],
+                )
+                .e()?;
+        }
         self.conn
             .execute(
                 "INSERT INTO budget_history (category_id, month, budget_cents) VALUES (?, ?, ?)
@@ -264,16 +309,20 @@ impl Core {
         Ok(())
     }
 
+    /// Presupuesto que regía un mes. Antes del primero apuntado no había
+    /// ninguno (0); sin historial, se usa el actual.
     pub fn budget_for_month(&self, category_id: i64, month: &str, fallback: i64) -> i64 {
         self.conn
             .query_row(
-                "SELECT budget_cents FROM budget_history WHERE category_id = ? AND month <= ? ORDER BY month DESC LIMIT 1",
+                "SELECT (SELECT budget_cents FROM budget_history WHERE category_id = ?1 AND month <= ?2 ORDER BY month DESC LIMIT 1)
+                 FROM budget_history WHERE category_id = ?1 LIMIT 1",
                 params![category_id, month],
-                |r| r.get(0),
+                |r| r.get::<_, Option<i64>>(0),
             )
             .optional()
             .ok()
             .flatten()
+            .map(|v| v.unwrap_or(0))
             .unwrap_or(fallback)
     }
 
@@ -373,7 +422,7 @@ impl Core {
                     .map_err(|_| "Ya existe una categoría con ese nombre y tipo".to_string())?;
                 let new_id = self.conn.last_insert_rowid();
                 if budget > 0 {
-                    self.record_budget_history(new_id, budget)?;
+                    self.record_budget_history(new_id, 0, budget)?;
                 }
                 new_id
             }
@@ -392,7 +441,7 @@ impl Core {
                     )
                     .map_err(|_| "Ya existe una categoría con ese nombre y tipo".to_string())?;
                 if budget != existing.budget_cents {
-                    self.record_budget_history(id, budget)?;
+                    self.record_budget_history(id, existing.budget_cents, budget)?;
                 }
                 id
             }
@@ -401,13 +450,22 @@ impl Core {
         Ok(result)
     }
 
-    /// Con movimientos se archiva (no se pierde histórico); sin ninguno, se borra.
+    /// Si se usa en algo (movimientos, recurrentes o gastos rápidos) se archiva,
+    /// para no perder nada; si no, se borra. Devuelve si se archivó.
     pub fn delete_category(&mut self, id: i64) -> R<bool> {
         let cat = self.category(id).ok_or("Categoría no encontrada")?;
         if ["otros", "otros ingresos"].contains(&cat.name.to_lowercase().as_str()) {
             return err(format!("«{}» no se puede borrar: es la categoría de reserva", cat.name));
         }
-        let archived = if cat.usage_count > 0 {
+        let refs: i64 = self
+            .conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM recurring WHERE category_id = ?1) + (SELECT COUNT(*) FROM templates WHERE category_id = ?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .e()?;
+        let archived = if cat.usage_count + refs > 0 {
             self.conn.execute("UPDATE categories SET archived = 1 WHERE id = ?", [id]).e()?;
             true
         } else {
@@ -455,11 +513,12 @@ impl Core {
             ps.push(V::Text(a.trim().to_string()));
         }
         if let Some(q) = f.q.as_ref().filter(|q| !q.trim().is_empty()) {
-            wh.push("(t.note LIKE ? OR c.name LIKE ? OR t.tags LIKE ?)");
-            let like = format!("%{}%", q.trim().trim_start_matches('#'));
-            ps.push(V::Text(like.clone()));
-            ps.push(V::Text(like.clone()));
-            ps.push(V::Text(like));
+            // Sin tildes ni mayúsculas, y sin comodines: «%» busca un «%».
+            wh.push("(instr(fz_fold(t.note), ?) > 0 OR instr(fz_fold(c.name), ?) > 0 OR instr(fz_fold(t.tags), ?) > 0)");
+            let text = util::fold(q.trim().trim_start_matches('#'));
+            for _ in 0..3 {
+                ps.push(V::Text(text.clone()));
+            }
         }
         if let Some(v) = f.amount_min {
             wh.push("t.amount_cents >= ?");
@@ -471,7 +530,7 @@ impl Core {
         }
         // Los fragmentos de WHERE son literales propios; los valores van como parámetros.
         let where_sql = if wh.is_empty() { String::new() } else { format!("WHERE {}", wh.join(" AND ")) };
-        let limit = if f.limit == 0 { 500 } else { f.limit.min(5000) };
+        let limit = if f.limit == 0 { 500 } else { f.limit.min(i64::MAX as usize) };
         let sql = format!("{TX_SELECT} {where_sql} ORDER BY t.date DESC, t.id DESC LIMIT {limit}");
         let items = self
             .conn
@@ -559,19 +618,15 @@ impl Core {
         })
     }
 
-    /// ¿Hay ya un movimiento igual (fecha, importe, tipo y nota)?
-    pub fn is_duplicate(&self, i: &TxInput) -> bool {
-        let date = if i.date.is_empty() { util::today_str() } else { i.date.clone() };
+    /// Cuántos movimientos iguales hay ya (fecha, importe, tipo y nota).
+    pub fn count_same(&self, i: &TxInput) -> i64 {
         self.conn
             .query_row(
-                "SELECT 1 FROM transactions WHERE date = ? AND amount_cents = ? AND type = ? AND note = ? COLLATE NOCASE LIMIT 1",
-                params![date, i.amount_cents, i.ty, i.note.trim()],
-                |_| Ok(()),
+                "SELECT COUNT(*) FROM transactions WHERE date = ? AND amount_cents = ? AND type = ? AND note = ? COLLATE NOCASE",
+                params![i.date, i.amount_cents, i.ty, i.note.trim()],
+                |r| r.get(0),
             )
-            .optional()
-            .ok()
-            .flatten()
-            .is_some()
+            .unwrap_or(0)
     }
 
     pub fn create_tx(&mut self, i: &TxInput) -> R<i64> {
@@ -627,7 +682,7 @@ impl Core {
             ps.push(a.to_string());
             ps.push(a.to_string());
         }
-        sql.push_str(" ORDER BY date DESC, id DESC LIMIT 1000");
+        sql.push_str(" ORDER BY date DESC, id DESC");
         self.conn
             .prepare(&sql)
             .and_then(|mut st| {

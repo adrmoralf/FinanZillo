@@ -57,13 +57,27 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                 ui.label(RichText::new(w::hide(format!("{}{pct}", util::eur_signed(g)), privacy)).font(theme::mono_bold(20.0)).color(if g >= 0 { pal.positive } else { pal.critical }));
             });
         });
+        if pf.unpriced > 0 {
+            ui.add_space(6.0);
+            let n = if pf.unpriced == 1 { "1 inversión no tiene precio todavía y cuenta".to_string() } else { format!("{} inversiones no tienen precio todavía y cuentan", pf.unpriced) };
+            ui.label(RichText::new(format!("{n} por lo invertido, sin ganancia ni pérdida.")).color(pal.muted));
+        }
         ui.add_space(16.0);
         w::hline(ui);
         if pf.items.is_empty() {
             w::empty_state(ui, ic::CHART_LINE_UP, "Sin inversiones", "Añade un fondo, ETF o cripto: el precio se busca solo en Yahoo o CoinGecko.");
         }
+        let mut closed_title = false;
         for inv in &pf.items {
             let mut ops = false;
+            let closed = inv.closed();
+            if closed && !closed_title {
+                closed_title = true;
+                ui.add_space(20.0);
+                ui.label(w::caps("Cerradas"));
+                ui.label(RichText::new("Vendidas enteras. Se guardan porque sus ventas cuentan en la renta de su año.").color(pal.muted));
+                w::hline(ui);
+            }
             let (resp, _) = w::row_frame(ui, false, |ui| {
                 ui.horizontal(|ui| {
                     // Columna del nombre acotada: la línea de precio va aparte.
@@ -80,7 +94,8 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                             _ => String::new(),
                         };
                         let src = if inv.provider == "manual" { "manual".to_string() } else { inv.symbol.clone() };
-                        ui.add(egui::Label::new(RichText::new(format!("{src} · {} ud · {price}{when}", (inv.units * 1e4).round() / 1e4)).font(theme::mono(11.0)).color(pal.muted)).truncate());
+                        let line = if closed { format!("{src} · sin participaciones") } else { format!("{src} · {} ud · {price}{when}", util::fmt_dec(inv.units, 4)) };
+                        ui.add(egui::Label::new(RichText::new(line).font(theme::mono(11.0)).color(pal.muted)).truncate());
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if w::icon_button(ui, ic::NOTEPAD, "Compras y ventas").clicked() {
@@ -89,14 +104,18 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                         ui.add_space(8.0);
                         ui.vertical(|ui| {
                             ui.with_layout(Layout::top_down(Align::RIGHT), |ui| {
-                                ui.label(RichText::new(w::hide(inv.value_cents.map(util::eur).unwrap_or("—".into()), privacy)).font(theme::mono_bold(15.0)));
-                                if let Some(g) = inv.gain_cents() {
+                                if !closed {
+                                    ui.label(RichText::new(w::hide(inv.value_cents.map(util::eur).unwrap_or("—".into()), privacy)).font(theme::mono_bold(15.0)));
+                                }
+                                if let Some(g) = if closed { Some(inv.realized_cents) } else { inv.gain_cents() } {
                                     ui.label(RichText::new(w::hide(util::eur_signed(g), privacy)).font(theme::mono(11.5)).color(if g >= 0 { pal.positive } else { pal.critical }));
                                 }
                             });
                         });
-                        let hist: Vec<f64> = inv.history.iter().map(|h| h.1).collect();
-                        charts::spark(ui, &hist, 120.0, 28.0);
+                        if !closed {
+                            let hist: Vec<f64> = inv.history.iter().map(|h| h.1).collect();
+                            charts::spark(ui, &hist, 120.0, 28.0);
+                        }
                     });
                 });
             });
@@ -112,9 +131,9 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                         _ => 0,
                     },
                     symbol: inv.symbol.clone(),
-                    units: inv.units.to_string().replace('.', ","),
+                    units: util::fmt_dec(inv.units, 9),
                     cost: util::fmt_num(inv.cost_cents).replace('.', ""),
-                    manual: inv.manual_price.map(|p| format!("{p:.2}").replace('.', ",")).unwrap_or_default(),
+                    manual: inv.manual_price.map(|p| util::fmt_dec(p, 6)).unwrap_or_default(),
                     query: String::new(),
                     hits: vec![],
                     searching: false,
@@ -123,6 +142,6 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
             }
         }
         ui.add_space(10.0);
-        ui.label(RichText::new("Los precios se actualizan al abrir y cada 15 minutos como mucho. Sin conexión se usa el último precio guardado.").color(pal.muted));
+        ui.label(RichText::new("Los precios se actualizan al abrir y cada 15 minutos mientras la app está abierta. Sin conexión se usa el último precio guardado.").color(pal.muted));
     });
 }

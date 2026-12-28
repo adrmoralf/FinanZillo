@@ -1,7 +1,8 @@
 //! Espacio de trabajo abierto: estado, caché de cálculos, guardado
 //! automático, barra lateral, atajos y diálogos.
 
-use std::sync::mpsc::Receiver;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use egui::{Align2, CornerRadius, Key, Modifiers, RichText, Sense, Stroke, Ui, pos2, vec2};
 use egui_phosphor::light as ic;
@@ -51,7 +52,8 @@ pub const NAV: [(View, &str, &str); 12] = [
 /// Cálculos que solo se rehacen cuando cambian los datos o el mes.
 #[derive(Default)]
 pub struct Cache {
-    pub key: (u64, String),
+    /// Versión de los datos, mes y día de hoy (los saldos cambian al pasar de día).
+    pub key: (u64, String, String),
     pub summary: Summary,
     pub pulse: Vec<PulseLine>,
     pub series: Vec<MonthTotals>,
@@ -59,7 +61,7 @@ pub struct Cache {
     pub portfolio: Portfolio,
     pub categories: Vec<Category>,
     pub templates: Vec<Template>,
-    pub networth: Option<(u64, Vec<NetPoint>)>,
+    pub networth: Option<((u64, String), Vec<NetPoint>)>,
 }
 
 pub struct Workspace {
@@ -70,6 +72,12 @@ pub struct Workspace {
     last_change: f64,
     pub last_saved: Option<String>,
     pub save_error: Option<String>,
+    /// Tras un fallo, no se reintenta solo hasta este momento.
+    retry_at: f64,
+    /// Fallo de la última copia de seguridad.
+    pub backup_error: Option<String>,
+    backup_version: u64,
+    backup_at: f64,
     pub view: View,
     pub month: String,
     pub privacy: bool,
@@ -81,6 +89,13 @@ pub struct Workspace {
     pub views: views::ViewStates,
     pub prices_rx: Option<Receiver<Vec<PriceResult>>>,
     pub prices_busy: bool,
+    prices_at: f64,
+    /// La descarga en curso la pidió el usuario (sus fallos se avisan siempre).
+    prices_forced: bool,
+    prices_errors: String,
+    /// PDF del informe generándose en otro hilo.
+    pub pdf_rx: Option<Receiver<Result<PathBuf, String>>>,
+    ctx: egui::Context,
     pub search_rx: Option<Receiver<Vec<SymbolHit>>>,
     /// Activación del PIN de Windows en curso (pide el PIN en otro hilo).
     pub hello_rx: Option<Receiver<Result<(), String>>>,
@@ -92,7 +107,14 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(mut core: Core, sealer: Sealer, dark: bool) -> Self {
-        core.apply_pending();
+        // Primera vez con esta versión: se guarda aparte el archivo como estaba.
+        let version = env!("CARGO_PKG_VERSION");
+        let mut backup_error = None;
+        if core.setting("app_version").as_deref() != Some(version) {
+            backup_error = store::safety_copy(version).err().map(|e| e.to_string());
+            let _ = core.set_setting("app_version", version);
+        }
+        let posted = core.apply_pending();
         let v = core.version;
         let mut ws = Workspace {
             core,
@@ -102,6 +124,10 @@ impl Workspace {
             last_change: 0.0,
             last_saved: None,
             save_error: None,
+            retry_at: 0.0,
+            backup_error,
+            backup_version: 0,
+            backup_at: 0.0,
             view: View::Mes,
             month: util::current_month(),
             privacy: false,
@@ -113,26 +139,33 @@ impl Workspace {
             views: views::ViewStates::default(),
             prices_rx: None,
             prices_busy: false,
+            prices_at: f64::NEG_INFINITY,
+            prices_forced: false,
+            prices_errors: String::new(),
+            pdf_rx: None,
+            ctx: egui::Context::default(),
             search_rx: None,
             hello_rx: None,
             lock_requested: false,
             last_input: 0.0,
-            last_pending: 0.0,
+            last_pending: f64::NEG_INFINITY,
             show_help: false,
         };
         ws.dark = ws.core.setting("tema").map(|t| t != "claro").unwrap_or(dark);
         // Guardado inicial (puede haber recurrentes o intereses recién apuntados).
         ws.save_now();
-        ws.refresh_prices(false);
+        if posted > 0 {
+            ws.toast(posted_text(posted), false);
+        }
         ws
     }
 
     pub fn toast(&mut self, text: impl Into<String>, error: bool) {
-        self.toasts.push(Toast { text: text.into(), error, until: self.now + if error { 6.0 } else { 3.5 }, undo_tx: None });
+        self.toasts.push(Toast { text: text.into(), error, secs: if error { 7.0 } else { 3.5 }, until: None, undo_tx: None });
     }
 
     pub fn toast_undo(&mut self, text: impl Into<String>, tx_id: i64) {
-        self.toasts.push(Toast { text: text.into(), error: false, until: self.now + 6.0, undo_tx: Some(tx_id) });
+        self.toasts.push(Toast { text: text.into(), error: false, secs: 6.0, until: None, undo_tx: Some(tx_id) });
     }
 
     /// Resultado de una operación: muestra el error si lo hay.
@@ -153,47 +186,107 @@ impl Workspace {
 
     // ---------- guardado ----------
 
-    pub fn save_now(&mut self) {
+    fn write_file(&self, sealer: &Sealer) -> Result<(), String> {
+        let plain = db::to_bytes(&self.core.conn).map_err(|e| e.to_string())?;
+        let sealed = sealer.seal(&plain).map_err(|e| e.to_string());
+        store::wipe(plain);
+        store::write_atomic(&store::data_file(), &sealed?).map_err(|e| e.to_string())
+    }
+
+    fn mark_saved(&mut self) {
+        self.saved_version = self.core.version;
+        self.save_error = None;
+        self.last_saved = Some(chrono::Local::now().format("%H:%M").to_string());
+    }
+
+    /// Guarda si hay cambios. Devuelve si todo ha quedado guardado.
+    pub fn save_now(&mut self) -> bool {
         if self.core.version == self.saved_version {
-            return;
+            return true;
         }
-        let result = (|| -> Result<(), String> {
-            let plain = db::to_bytes(&self.core.conn).map_err(|e| e.to_string())?;
-            let sealed = self.sealer.seal(&plain).map_err(|e| e.to_string())?;
-            store::wipe(plain);
-            store::write_atomic(&store::data_file(), &sealed).map_err(|e| e.to_string())?;
-            let ext = self.core.setting("backup_dir").filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from);
-            let _ = store::daily_backup(&sealed, ext.as_deref(), 30);
-            Ok(())
-        })();
-        match result {
+        match self.write_file(&self.sealer) {
             Ok(()) => {
-                self.saved_version = self.core.version;
-                self.save_error = None;
-                self.last_saved = Some(chrono::Local::now().format("%H:%M").to_string());
+                self.mark_saved();
+                // La copia del día se pone al día cada 10 minutos (y al cerrar).
+                if self.now >= self.backup_at {
+                    self.backup();
+                }
+                true
             }
             Err(e) => {
                 if self.save_error.as_deref() != Some(e.as_str()) {
                     self.toast(format!("No se pudo guardar: {e}"), true);
                 }
                 self.save_error = Some(e);
+                self.retry_at = self.now + 5.0;
+                false
             }
         }
+    }
+
+    /// Al bloquear o cerrar: guarda y deja la copia del día con lo último.
+    pub fn save_all(&mut self) -> bool {
+        let ok = self.save_now();
+        if ok && self.backup_version != self.saved_version {
+            self.backup();
+        }
+        ok
+    }
+
+    /// Copia el archivo ya guardado a las carpetas de copias.
+    fn backup(&mut self) {
+        self.backup_at = self.now + 600.0;
+        self.backup_version = self.saved_version;
+        let ext = self.core.setting("backup_dir").filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+        let r = std::fs::read(store::data_file()).map_err(|e| e.to_string()).and_then(|b| store::daily_backup(&b, ext.as_deref(), 30));
+        let e = r.err();
+        if let Some(e) = e.as_ref().filter(|e| self.backup_error.as_ref() != Some(e)) {
+            self.toast(format!("La copia de seguridad ha fallado en {e}"), true);
+        }
+        self.backup_error = e;
+    }
+
+    /// No se bloquea con cambios sin guardar (se perderían): se tapan los
+    /// importes y se avisa.
+    pub fn lock_refused(&mut self) {
+        self.privacy = true;
+        self.last_input = self.now;
+        let why = self.save_error.clone().unwrap_or_default();
+        self.toast(format!("No se ha bloqueado: hay cambios que no se pueden guardar ({why}). Los importes quedan ocultos."), true);
+    }
+
+    /// Sustituye todos los datos por los de otra base, guardando antes una
+    /// copia de los actuales.
+    pub fn import_database(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let conn = db::import_sqlite_file(path)?;
+        if !self.save_now() {
+            return Err("No se pudieron guardar los datos actuales antes de sustituirlos: no se ha cambiado nada".into());
+        }
+        let name = format!("importar-{}", chrono::Local::now().format("%Y-%m-%d-%H%M%S"));
+        store::safety_copy(&name).map_err(|e| format!("No se pudo hacer la copia previa: {e}"))?;
+        self.core.replace_all(conn);
+        let _ = self.core.set_setting("app_version", env!("CARGO_PKG_VERSION"));
+        self.core.apply_pending();
+        self.views = views::ViewStates::default();
+        Ok(())
     }
 
     pub fn change_password(&mut self, new: &str) -> Result<(), String> {
         if new.chars().count() < 8 {
             return Err("La contraseña debe tener al menos 8 caracteres".into());
         }
-        self.sealer = Sealer::new(new).map_err(|e| e.to_string())?;
-        self.saved_version = 0;
-        self.save_now();
+        // Primero se guarda con la clave nueva; si falla, todo sigue como estaba.
+        let sealer = Sealer::new(new).map_err(|e| e.to_string())?;
+        self.write_file(&sealer).map_err(|e| format!("No se pudo guardar con la contraseña nueva: sigue valiendo la de antes ({e})"))?;
+        self.sealer = sealer;
+        self.mark_saved();
+        self.backup();
         // La clave cambió: el PIN guardaba la anterior y ya no sirve.
         if crate::hello::enabled() {
             crate::hello::disable();
             self.toast("El desbloqueo con PIN se ha desactivado al cambiar la contraseña: vuelve a activarlo en Ajustes", false);
         }
-        if self.save_error.is_some() { Err("No se pudo guardar con la contraseña nueva".into()) } else { Ok(()) }
+        Ok(())
     }
 
     pub fn verify_password(&self, pw: &str) -> bool {
@@ -203,7 +296,7 @@ impl Workspace {
     // ---------- caché ----------
 
     pub fn refresh_cache(&mut self) {
-        let key = (self.core.version, self.month.clone());
+        let key = (self.core.version, self.month.clone(), util::today_str());
         if self.cache.key == key {
             return;
         }
@@ -222,7 +315,7 @@ impl Workspace {
     }
 
     pub fn networth(&mut self) -> &[NetPoint] {
-        let v = self.core.version;
+        let v = (self.core.version, util::today_str());
         if self.cache.networth.as_ref().is_none_or(|(ver, _)| *ver != v) {
             self.cache.networth = Some((v, self.core.networth()));
         }
@@ -239,20 +332,42 @@ impl Workspace {
 
     // ---------- precios en segundo plano ----------
 
+    /// Pide los precios. Sin `force`, solo si tienen más de 15 minutos y sin
+    /// insistir antes de ese tiempo aunque fallen.
     pub fn refresh_prices(&mut self, force: bool) {
-        if self.prices_busy || (!force && !self.core.prices_stale()) {
+        if self.prices_busy {
             return;
         }
         let req = self.core.price_requests();
         if req.is_empty() {
+            // Solo hay inversiones manuales (o ninguna): basta la foto del día.
+            self.core.store_prices(&[]);
+            return;
+        }
+        if !force && (self.now - self.prices_at < 900.0 || !self.core.prices_stale()) {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(crate::ledger::investments::fetch_prices(req));
+            ctx.request_repaint();
         });
         self.prices_rx = Some(rx);
         self.prices_busy = true;
+        self.prices_at = self.now;
+        self.prices_forced = force;
+    }
+
+    /// Genera el PDF en otro hilo: el navegador tarda unos segundos.
+    pub fn export_pdf(&mut self, html: String, path: PathBuf) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(views::informe::html_to_pdf(&html, &path).map(|()| path));
+            ctx.request_repaint();
+        });
+        self.pdf_rx = Some(rx);
     }
 
     /// Activa el desbloqueo con el PIN de Windows (pide el PIN).
@@ -269,24 +384,29 @@ impl Workspace {
     }
 
     fn poll_background(&mut self) {
-        if let Some(rx) = &self.hello_rx {
-            if let Ok(r) = rx.try_recv() {
-                self.hello_rx = None;
-                match r {
-                    Ok(()) => self.toast("Listo: la próxima vez podrás entrar con el PIN de Windows", false),
-                    Err(e) => self.toast(e, true),
-                }
+        if let Some(r) = poll(&mut self.hello_rx) {
+            match r.unwrap_or_else(|| Err("No se pudo activar el PIN de Windows".into())) {
+                Ok(()) => self.toast("Listo: la próxima vez podrás entrar con el PIN de Windows", false),
+                Err(e) => self.toast(e, true),
             }
         }
-        if let Some(rx) = &self.prices_rx {
-            if let Ok(res) = rx.try_recv() {
-                let errors = self.core.store_prices(&res);
-                self.prices_rx = None;
-                self.prices_busy = false;
-                if !errors.is_empty() {
-                    self.toast(format!("Precios sin actualizar: {}", errors.join(" · ")), true);
+        if let Some(r) = poll(&mut self.pdf_rx) {
+            match r.unwrap_or_else(|| Err("No se pudo generar el PDF".into())) {
+                Ok(path) => {
+                    self.toast("PDF guardado", false);
+                    let _ = std::process::Command::new("explorer").arg(path).spawn();
                 }
+                Err(e) => self.toast(e, true),
             }
+        }
+        if let Some(r) = poll(&mut self.prices_rx) {
+            self.prices_busy = false;
+            let errors = self.core.store_prices(&r.unwrap_or_default()).join(" · ");
+            // Los fallos de las actualizaciones automáticas se avisan una vez.
+            if !errors.is_empty() && (self.prices_forced || errors != self.prices_errors) {
+                self.toast(format!("Precios sin actualizar: {errors}"), true);
+            }
+            self.prices_errors = errors;
         }
     }
 
@@ -300,13 +420,16 @@ impl Workspace {
             if (i.consume_key(Modifiers::COMMAND, Key::N) || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::N)) && !modal_open {
                 self.modal = Modal::new_tx(&self.core);
             }
-            if i.consume_key(Modifiers::COMMAND, Key::T) {
+            if i.consume_key(Modifiers::COMMAND, Key::T) && !modal_open {
                 self.modal = Modal::new_transfer();
             }
             if i.consume_key(Modifiers::COMMAND, Key::S) {
                 self.saved_version = 0;
-                self.save_now();
-                self.toast("Guardado", false);
+                self.save_error = None;
+                // Si falla, `save_now` ya lo dice.
+                if self.save_now() {
+                    self.toast("Guardado", false);
+                }
             }
             if i.consume_key(Modifiers::COMMAND, Key::H) {
                 self.privacy = !self.privacy;
@@ -314,7 +437,7 @@ impl Workspace {
             if i.consume_key(Modifiers::COMMAND, Key::L) {
                 self.lock_requested = true;
             }
-            if i.consume_key(Modifiers::COMMAND, Key::F) {
+            if i.consume_key(Modifiers::COMMAND, Key::F) && !modal_open {
                 go = Some(View::Movimientos);
                 self.views.mov.focus_search = true;
             }
@@ -323,21 +446,30 @@ impl Workspace {
             }
             let nums = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9, Key::Num0];
             for (k, (v, _, _)) in nums.iter().zip(NAV.iter()) {
-                if i.consume_key(Modifiers::COMMAND, *k) {
+                if i.consume_key(Modifiers::COMMAND, *k) && !modal_open {
                     go = Some(*v);
                 }
             }
             if !typing && !modal_open {
                 if i.consume_key(Modifiers::ALT, Key::ArrowLeft) || i.consume_key(Modifiers::COMMAND, Key::PageUp) {
-                    self.month = util::add_months(&self.month, -1);
+                    self.move_month(-1);
                 }
                 if i.consume_key(Modifiers::ALT, Key::ArrowRight) || i.consume_key(Modifiers::COMMAND, Key::PageDown) {
-                    self.month = util::add_months(&self.month, 1);
+                    self.move_month(1);
                 }
             }
         });
         if let Some(v) = go {
             self.view = v;
+        }
+    }
+
+    /// Cambia el mes que se está viendo (Movimientos tiene el suyo).
+    fn move_month(&mut self, by: i32) {
+        if self.view == View::Movimientos {
+            self.views.mov.move_month(by);
+        } else {
+            self.month = util::add_months(&self.month, by);
         }
     }
 
@@ -448,6 +580,7 @@ impl Workspace {
     /// Dibuja todo. Devuelve true si hay que bloquear.
     pub fn ui(&mut self, ui: &mut Ui) -> bool {
         let ctx = ui.ctx().clone();
+        self.ctx = ctx.clone();
         self.now = ctx.input(|i| i.time);
         if ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving()) {
             self.last_input = self.now;
@@ -463,7 +596,7 @@ impl Workspace {
             self.seen_version = self.core.version;
             self.last_change = self.now;
         }
-        if self.core.version != self.saved_version && self.now - self.last_change > 0.8 {
+        if self.core.version != self.saved_version && self.now - self.last_change > 0.8 && self.now >= self.retry_at {
             self.save_now();
         }
         if self.core.version != self.saved_version {
@@ -472,9 +605,11 @@ impl Workspace {
         // Al cambiar de día (app abierta de un día para otro) entran recurrentes e intereses.
         if self.now - self.last_pending > 60.0 {
             self.last_pending = self.now;
-            if self.core.apply_pending() > 0 {
-                self.toast("Movimientos recurrentes e intereses al día", false);
+            let posted = self.core.apply_pending();
+            if posted > 0 {
+                self.toast(posted_text(posted), false);
             }
+            self.refresh_prices(false);
         }
         // Autobloqueo por inactividad.
         let mins: f64 = self.core.setting("autolock_min").and_then(|v| v.parse().ok()).unwrap_or(15.0);
@@ -501,6 +636,21 @@ impl Workspace {
         self.lock_requested = false;
         lock
     }
+}
+
+/// Respuesta de un hilo, si ha llegado: `Some(None)` si se cayó sin responder.
+pub fn poll<T>(rx: &mut Option<Receiver<T>>) -> Option<Option<T>> {
+    let r = match rx.as_ref()?.try_recv() {
+        Ok(v) => Some(v),
+        Err(TryRecvError::Disconnected) => None,
+        Err(TryRecvError::Empty) => return None,
+    };
+    *rx = None;
+    Some(r)
+}
+
+fn posted_text(n: usize) -> String {
+    if n == 1 { "Se ha apuntado 1 movimiento automático".into() } else { format!("Se han apuntado {n} movimientos automáticos (recurrentes e intereses)") }
 }
 
 /// Encabezado de sección: título + navegación de mes opcional.

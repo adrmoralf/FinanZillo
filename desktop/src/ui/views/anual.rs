@@ -41,7 +41,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                         let pct = util::pct(cur - prev, prev.abs());
                         let good = (pct > 0) == up_good;
                         ui.label(
-                            RichText::new(format!("{}{}% vs {}", if pct >= 0 { "+" } else { "−" }, pct.abs(), year - 1))
+                            RichText::new(format!("{}{}% vs {}{}", if pct >= 0 { "+" } else { "−" }, pct.abs(), if y.prev_partial { "mismo periodo de " } else { "" }, year - 1))
                                 .font(theme::mono(11.5))
                                 .color(if good { pal.positive } else { pal.critical }),
                         );

@@ -170,7 +170,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
             }
             line(&mut c[0], format!("{} nóminas importadas de {year}", input.payslips));
             if input.interest > 0.0 {
-                line(&mut c[0], format!("Intereses de cuentas: {} (se supone que el banco retuvo el 19 %)", w::hide(eur(input.interest), privacy)));
+                line(&mut c[0], format!("Intereses de cuentas: {} brutos, {} ya retenidos por el banco", w::hide(eur(input.interest), privacy), w::hide(eur(input.interest_withheld), privacy)));
             }
             if input.sales > 0 {
                 line(&mut c[0], format!("{} venta(s) de inversiones: {}", input.sales, w::hide(eur(input.gains), privacy)));

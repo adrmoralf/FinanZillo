@@ -1,9 +1,11 @@
 //! Movimientos: filtros, totales y lista agrupada por día con columnas fijas.
 
+use std::collections::HashMap;
+
 use egui::{Align, Layout, RichText, Ui, vec2};
 use egui_phosphor::light as ic;
 
-use crate::ledger::{Transfer, Tx, TxFilter};
+use crate::ledger::{Transfer, Tx, TxFilter, TxList};
 use crate::ui::forms::Modal;
 use crate::ui::theme::{self, p};
 use crate::ui::widgets::{self as w, Kind};
@@ -20,6 +22,21 @@ pub struct MovState {
     pub min: String,
     pub max: String,
     pub focus_search: bool,
+    /// Cuántos movimientos se listan; «Mostrar más» añade otra página.
+    shown: usize,
+    /// Último resultado: solo se consulta si cambian los datos o el filtro.
+    cache: Option<Listing>,
+}
+
+/// Movimientos por página.
+const PAGE: usize = 300;
+
+struct Listing {
+    version: u64,
+    filter: TxFilter,
+    shown: usize,
+    list: TxList,
+    transfers: Vec<Transfer>,
 }
 
 impl Default for MovState {
@@ -34,11 +51,19 @@ impl Default for MovState {
             min: String::new(),
             max: String::new(),
             focus_search: false,
+            shown: PAGE,
+            cache: None,
         }
     }
 }
 
 impl MovState {
+    pub fn move_month(&mut self, by: i32) {
+        if let Some(m) = &self.month {
+            self.month = Some(util::add_months(m, by));
+            self.day = None;
+        }
+    }
     pub fn reset_to_month(&mut self, m: &str) {
         *self = MovState { month: Some(m.to_string()), ..Default::default() };
     }
@@ -165,7 +190,7 @@ fn transfer_row(ws: &mut Workspace, ui: &mut Ui, t: &Transfer) {
         });
     });
     if del {
-        ws.modal = Modal::confirm_delete_transfer(t);
+        ws.modal = Modal::confirm_delete_transfer(t, ws.privacy);
     } else if edit || resp.clicked() {
         ws.modal = Modal::edit_transfer(t);
     }
@@ -221,6 +246,10 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
     let mut acc_opts: Vec<(String, String)> = vec![(String::new(), "Todas las cuentas".into())];
     acc_opts.extend(ws.cache.accounts.iter().map(|a| (a.name.clone(), a.name.clone())));
     let st = &mut ws.views.mov;
+    // Al pasar de gastos a ingresos, una categoría de gasto no puede seguir puesta.
+    if !cat_opts.iter().any(|(id, _)| *id == st.category) {
+        st.category = None;
+    }
     // Con la ventana estrecha los filtros bajan de línea en vez de salirse.
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
@@ -257,19 +286,19 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
         q: if st.q.trim().is_empty() { None } else { Some(st.q.clone()) },
         amount_min: util::parse_amount_cents(&st.min),
         amount_max: util::parse_amount_cents(&st.max),
-        limit: 2000,
+        limit: 0,
     };
-    let list = ws.core.transactions(&f);
-    let only_tx = f.ty.is_some() || f.category_id.is_some() || f.q.is_some() || f.amount_min.is_some() || f.amount_max.is_some();
-    let transfers: Vec<Transfer> = if only_tx {
-        vec![]
-    } else {
-        ws.core
-            .transfers(f.month.as_deref(), f.account.as_deref())
-            .into_iter()
-            .filter(|t| st.day.as_ref().is_none_or(|d| &t.date == d))
-            .collect()
-    };
+    let version = ws.core.version;
+    let mut cached = ws.views.mov.cache.take();
+    if cached.as_ref().is_none_or(|c| c.filter != f) {
+        ws.views.mov.shown = PAGE;
+    }
+    let shown = ws.views.mov.shown;
+    if cached.as_ref().is_none_or(|c| c.version != version || c.filter != f || c.shown != shown) {
+        cached = Some(query(ws, version, f, shown));
+    }
+    let Some(found) = cached else { return };
+    let (list, transfers) = (&found.list, &found.transfers);
 
     // Totales del filtro.
     ui.horizontal(|ui| {
@@ -283,19 +312,23 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
     ui.add_space(4.0);
     w::hline(ui);
 
-    // Lista agrupada por día.
+    // Lista agrupada por día (los movimientos ya vienen ordenados).
+    let mut by_day: HashMap<&str, Vec<&Tx>> = HashMap::new();
+    for t in &list.items {
+        by_day.entry(&t.date).or_default().push(t);
+    }
     let mut days: Vec<String> = list.items.iter().map(|t| t.date.clone()).chain(transfers.iter().map(|t| t.date.clone())).collect();
     days.sort();
     days.dedup();
     days.reverse();
-    let items = list.items.clone();
+    let mut more = false;
     super::scroll(ui, "mov_lista", |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         if days.is_empty() {
             w::empty_state(ui, ic::MAGNIFYING_GLASS, "No hay movimientos con estos filtros", "Prueba con otro mes o pulsa «Limpiar».");
         }
         for d in &days {
-            let day_tx: Vec<&Tx> = items.iter().filter(|t| &t.date == d).collect();
+            let day_tx = by_day.remove(d.as_str()).unwrap_or_default();
             let net: i64 = day_tx.iter().map(|t| t.signed()).sum();
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -309,7 +342,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
             for t in day_tx {
                 match tx_row(ws, ui, t, false) {
                     RowAction::Edit => ws.modal = Modal::edit_tx(t),
-                    RowAction::Delete => ws.modal = Modal::confirm_delete_tx(t),
+                    RowAction::Delete => ws.modal = Modal::confirm_delete_tx(t, ws.privacy),
                     RowAction::Repeat => {
                         let r = ws.core.create_tx(&crate::ledger::TxInput {
                             ty: t.ty.clone(),
@@ -332,5 +365,35 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                 transfer_row(ws, ui, tr);
             }
         }
+        if (list.items.len() as i64) < list.total_count {
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Se ven {} de {} movimientos.", list.items.len(), list.total_count)).color(pal.muted));
+                more = w::button(ui, Some(ic::CARET_DOWN), "Mostrar más", Kind::Secondary).clicked();
+            });
+        }
     });
+    let st = &mut ws.views.mov;
+    if more {
+        st.shown += PAGE;
+    }
+    st.cache = Some(found);
+}
+
+/// Consulta una página del filtro. Si no cabe entero, el último día se deja
+/// para la siguiente: así ninguno sale a medias, con un total que no es el suyo.
+fn query(ws: &Workspace, version: u64, filter: TxFilter, shown: usize) -> Listing {
+    let mut list = ws.core.transactions(&TxFilter { limit: shown, ..filter.clone() });
+    let mut since = String::new();
+    if (list.items.len() as i64) < list.total_count {
+        let last = list.items.last().map(|t| t.date.clone()).unwrap_or_default();
+        if list.items.first().is_some_and(|t| t.date != last) {
+            list.items.retain(|t| t.date != last);
+        }
+        since = list.items.last().map(|t| t.date.clone()).unwrap_or_default();
+    }
+    let only_tx = filter.ty.is_some() || filter.category_id.is_some() || filter.q.is_some() || filter.amount_min.is_some() || filter.amount_max.is_some();
+    let mut transfers = if only_tx { vec![] } else { ws.core.transfers(filter.month.as_deref(), filter.account.as_deref()) };
+    transfers.retain(|t| t.date >= since && filter.from.as_ref().is_none_or(|d| &t.date == d));
+    Listing { version, filter, shown, list, transfers }
 }

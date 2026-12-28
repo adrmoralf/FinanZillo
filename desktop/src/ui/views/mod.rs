@@ -21,7 +21,6 @@ use super::workspace::{View, Workspace};
 pub struct ViewStates {
     pub mov: movimientos::MovState,
     pub anual_year: Option<i32>,
-    pub informe_month: Option<String>,
     pub ajustes: ajustes::AjustesState,
     pub nominas: nominas::NominasState,
     pub renta: renta::RentaState,

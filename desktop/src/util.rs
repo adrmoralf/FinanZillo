@@ -132,28 +132,54 @@ pub fn eur_signed(cents: i64) -> String {
     }
 }
 
-/// Acepta 12.5, "12,50", "1.234,56", "1234.56", "12€"... → céntimos.
+/// Pasa a decimal con punto un número escrito a mano (sin signo). La coma es
+/// decimal y el punto separa miles si deja grupos de tres cifras: «1.234» y
+/// «1.234,56» son mil doscientos treinta y cuatro; «12.5» y «1234.56» llevan
+/// decimales. Con los dos signos, el último es el decimal («1,234.56»).
+fn normalize_number(s: &str) -> Option<String> {
+    if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.') || !s.contains(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    // Miles bien puestos: un grupo de 1 a 3 cifras (sin cero delante) y luego de 3 en 3.
+    let grouped = |t: &str, sep: char| {
+        let g: Vec<&str> = t.split(sep).collect();
+        (1..=3).contains(&g[0].len()) && !g[0].starts_with('0') && g[1..].iter().all(|x| x.len() == 3)
+    };
+    let (commas, dots) = (s.matches(',').count(), s.matches('.').count());
+    match (commas, dots) {
+        (0, 0) => Some(s.to_string()),
+        (1, 0) => Some(s.replace(',', ".")),
+        (0, _) if grouped(s, '.') => Some(s.replace('.', "")),
+        (_, 0) if grouped(s, ',') => Some(s.replace(',', "")),
+        (0, 1) => Some(s.to_string()),
+        (0, _) | (_, 0) => None,
+        _ => {
+            let dec = if s.rfind(',') > s.rfind('.') { ',' } else { '.' };
+            let mil = if dec == ',' { '.' } else { ',' };
+            let (int, frac) = s.split_once(dec)?;
+            (grouped(int, mil) && !frac.contains([',', '.'])).then(|| format!("{}.{frac}", int.replace(mil, "")))
+        }
+    }
+}
+
+/// Importe → céntimos. Acepta 12.5, "12,50", "1.234", "1.234,56", "1234.56", "12€"...
 pub fn parse_amount_cents(value: &str) -> Option<i64> {
-    let mut s: String = value.chars().filter(|c| !c.is_whitespace() && *c != '€').collect();
-    if s.is_empty() {
-        return None;
-    }
-    if s.contains(',') {
-        s = s.replace('.', "").replacen(',', ".", 1);
-    }
-    let f: f64 = s.parse().ok()?;
-    if !f.is_finite() {
-        return None;
-    }
-    Some((f * 100.0).round() as i64)
+    let s: String = value.chars().filter(|c| !c.is_whitespace() && *c != '€').map(|c| if c == '−' { '-' } else { c }).collect();
+    let (sign, body) = match s.strip_prefix('-') {
+        Some(b) => (-1.0, b),
+        None => (1.0, s.strip_prefix('+').unwrap_or(&s)),
+    };
+    let f: f64 = normalize_number(body)?.parse().ok()?;
+    // Tope razonable: así una suma de importes nunca se desborda.
+    (f < 1e12).then(|| (sign * f * 100.0).round() as i64)
 }
 
 /// Importe que admite operaciones: "12,50+3*2" → 1850 céntimos.
 /// Sin operadores se comporta como `parse_amount_cents`.
 pub fn eval_amount_cents(input: &str) -> Option<i64> {
-    let s: String = input.chars().filter(|c| !c.is_whitespace() && *c != '€').collect();
+    let s: String = input.chars().filter(|c| !c.is_whitespace() && *c != '€').map(|c| if c == '−' { '-' } else { c }).collect();
     let body = s.trim_start_matches(['+', '-']);
-    if !body.contains(['+', '-', '*', '/', 'x', '×', '(', ')']) {
+    if !body.contains(['+', '-', '*', '/', 'x', 'X', '×', '(', ')']) {
         return parse_amount_cents(&s);
     }
     // Analizador recursivo sencillo; los números usan coma o punto decimal.
@@ -186,7 +212,7 @@ pub fn eval_amount_cents(input: &str) -> Option<i64> {
             let mut v = self.factor()?;
             while let Some(c) = self.peek() {
                 match c {
-                    b'*' | b'x' => {
+                    b'*' | b'x' | b'X' => {
                         self.i += 1;
                         v *= self.factor()?
                     }
@@ -224,8 +250,7 @@ pub fn eval_amount_cents(input: &str) -> Option<i64> {
                         self.i += 1;
                     }
                     let num = std::str::from_utf8(&self.b[start..self.i]).ok()?;
-                    let n = if num.contains(',') { num.replace('.', "").replace(',', ".") } else { num.to_string() };
-                    n.parse().ok()
+                    normalize_number(num)?.parse().ok()
                 }
             }
         }
@@ -233,10 +258,46 @@ pub fn eval_amount_cents(input: &str) -> Option<i64> {
     let norm = s.replace('×', "*");
     let mut p = P { b: norm.as_bytes(), i: 0 };
     let v = p.expr()?;
-    if p.i != p.b.len() || !v.is_finite() {
+    if p.i != p.b.len() || !v.is_finite() || v.abs() >= 1e12 {
         return None;
     }
     Some((v * 100.0).round() as i64)
+}
+
+/// Precio con todos sus decimales («112,3456»); mismas reglas que los importes.
+pub fn parse_price(s: &str) -> Option<f64> {
+    let s: String = s.chars().filter(|c| !c.is_whitespace() && *c != '€').collect();
+    normalize_number(&s)?.parse().ok()
+}
+
+/// Participaciones: aquí un punto suelto siempre es decimal («1.234» son
+/// 1,234 unidades), como las muestran los brókers.
+pub fn parse_units(s: &str) -> Option<f64> {
+    let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if s.contains(',') && s.contains('.') { normalize_number(&s)?.parse().ok() } else { s.replace(',', ".").parse().ok().filter(|v: &f64| v.is_finite()) }
+}
+
+/// Número con coma y sin ceros de más, con un máximo de `max` decimales.
+pub fn fmt_dec(v: f64, max: usize) -> String {
+    let s = format!("{v:.max$}");
+    let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { &s };
+    s.replace('.', ",")
+}
+
+/// Minúsculas y sin tildes, para buscar «cafe» y encontrar «Café».
+pub fn fold(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| c.to_lowercase())
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            c => c,
+        })
+        .collect()
 }
 
 pub fn pct(part: i64, total: i64) -> i64 {
@@ -272,6 +333,37 @@ mod tests {
         assert_eq!(parse_amount_cents("12€"), Some(1200));
         assert_eq!(parse_amount_cents(""), None);
         assert_eq!(parse_amount_cents("abc"), None);
+    }
+
+    /// Punto de miles: «1.234» son mil doscientos treinta y cuatro euros.
+    #[test]
+    fn importes_con_miles() {
+        for (t, c) in [
+            ("1.234", 123400),
+            ("10.000", 1000000),
+            ("-1.500", -150000),
+            ("−1.500", -150000),
+            ("1.234.567", 123456700),
+            ("1.234.567,89", 123456789),
+            ("1,234.56", 123456),
+            ("12.5", 1250),
+            ("0.125", 13),
+            ("1234.567", 123457),
+            ("1 234,50", 123450),
+        ] {
+            assert_eq!(parse_amount_cents(t), Some(c), "{t}");
+        }
+        for t in ["1.23.4", "1.2345,6", "1e5", "inf", "1,2,3", ".", ","] {
+            assert_eq!(parse_amount_cents(t), None, "{t}");
+        }
+        assert_eq!(eval_amount_cents("1.200+300"), Some(150000));
+        assert_eq!(eval_amount_cents("2X3"), Some(600));
+        assert_eq!(parse_units("1.234"), Some(1.234));
+        assert_eq!(parse_units("1.234,5"), Some(1234.5));
+        assert_eq!(parse_price("112,3456"), Some(112.3456));
+        assert_eq!(fmt_dec(112.3456, 6), "112,3456");
+        assert_eq!(fmt_dec(100.0, 6), "100");
+        assert_eq!(fold("Café Ñandú"), "cafe nandu");
     }
 
     #[test]
