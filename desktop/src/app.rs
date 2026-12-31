@@ -77,9 +77,9 @@ fn create_new(password: String, import: Option<PathBuf>) -> Opened {
         None => db::new_memory().map_err(|e| e.to_string())?,
     };
     let sealer = Sealer::new(&password).map_err(|e| e.to_string())?;
-    let core = Core::new(conn);
+    let mut core = Core::new(conn);
     // Primer guardado inmediato: a partir de aquí ya existe el archivo cifrado.
-    let plain = db::to_bytes(&core.conn).map_err(|e| e.to_string())?;
+    let plain = db::to_bytes(&mut core.conn).map_err(|e| e.to_string())?;
     let sealed = sealer.seal(&plain).map_err(|e| e.to_string())?;
     store::wipe(plain);
     store::write_atomic(&store::data_file(), &sealed).map_err(|e| e.to_string())?;
@@ -153,6 +153,7 @@ impl eframe::App for App {
                     sh.inject(&ctx, ws);
                     sh.dialogs(ws);
                     sh.click(ws, &ctx);
+                    sh.cloud(ws);
                     self.dark = ws.dark;
                     if sh.tick(&ctx) {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -348,6 +349,7 @@ impl eframe::App for App {
                     // Bloquear: guardar y volver a pedir la contraseña. Si no se
                     // puede guardar, bloquear perdería los cambios.
                     if ws.save_all() {
+                        ws.sync_last();
                         // Al bloquear no salta el PIN solo (podrías no estar delante): botón.
                         next = Some(Phase::Locked { pass: String::new(), error: String::new(), attempts: 0, hello_tried: true });
                     } else {
@@ -389,6 +391,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Phase::Open(ws) = &mut self.phase {
             ws.save_all();
+            ws.sync_last();
         }
     }
 

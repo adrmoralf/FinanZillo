@@ -16,10 +16,12 @@ struct Bench {
     t: f64,
     /// Control que toma el foco en el siguiente fotograma.
     focus: Option<egui::Id>,
+    device: &'static str,
 }
 
 impl Drop for Bench {
     fn drop(&mut self) {
+        store::DEVICE.set(self.device);
         let _ = std::fs::remove_dir_all(store::data_dir());
     }
 }
@@ -35,7 +37,7 @@ fn bench(core: Core) -> Bench {
     ctx.set_fonts(theme::fonts());
     theme::apply(&ctx, true);
     // La ventana lleva un rato abierta (pantalla de contraseña) al entrar.
-    let mut b = Bench { ctx, ws: Workspace::new(core, Sealer::new(PASS).unwrap(), true), t: 20.0, focus: None };
+    let mut b = Bench { ctx, ws: Workspace::new(core, Sealer::new(PASS).unwrap(), true), t: 20.0, focus: None, device: store::DEVICE.get() };
     b.frame(vec![]);
     b
 }
@@ -65,6 +67,7 @@ fn spend(core: &mut Core, cents: i64, note: &str) -> i64 {
 impl Bench {
     /// Un fotograma; devuelve si la app pide bloquear.
     fn frame(&mut self, events: Vec<Event>) -> bool {
+        store::DEVICE.set(self.device);
         self.t += 0.05;
         let mut lock = false;
         let raw = RawInput {
@@ -236,10 +239,10 @@ fn copia_del_dia_y_antes_de_importar() {
 fn copia_al_estrenar_version() {
     let mut c = empty();
     spend(&mut c, 100, "de la versión anterior");
-    let b = bench(c);
+    let mut b = bench(c);
     // Se cierra con la marca de otra versión y se vuelve a abrir.
     b.ws.core.conn.execute("UPDATE app_settings SET value = '2.0.0' WHERE key = 'app_version'", []).unwrap();
-    let plain = crate::db::to_bytes(&b.ws.core.conn).unwrap();
+    let plain = crate::db::to_bytes(&mut b.ws.core.conn).unwrap();
     store::write_atomic(&store::data_file(), &Sealer::new(PASS).unwrap().seal(&plain).unwrap()).unwrap();
     let before = std::fs::read(store::data_file()).unwrap();
     let ws = Workspace::new(open(PASS).unwrap(), Sealer::new(PASS).unwrap(), true);
@@ -335,4 +338,230 @@ fn editar_cuenta_sin_saldo_inicial() {
     assert_eq!((a.stored, a.current_cents), (true, 10000));
     // Con una fecha posterior, se avisa de lo que queda fuera.
     assert_eq!(b.ws.core.movements_before("efectivo", "2026-02-01"), 1);
+}
+
+// ---------- dos aparatos y la nube ----------
+
+/// La nube en miniatura, con las mismas reglas de versiones que la de verdad
+/// (`movil/nube`). Con `FZ_NUBE=http://127.0.0.1:8787` se usa la de verdad
+/// (recién vaciada).
+fn cloud() -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    if let Ok(url) = std::env::var("FZ_NUBE") {
+        return url;
+    }
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut devices, mut version, mut data): (Vec<(usize, String)>, i64, Vec<u8>) = (Vec::new(), 0, Vec::new());
+        let mut born = 0;
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut head = Vec::new();
+            loop {
+                let mut l = String::new();
+                if r.read_line(&mut l).unwrap_or(0) == 0 || l.trim().is_empty() {
+                    break;
+                }
+                head.push(l.trim().to_string());
+            }
+            let Some(first) = head.first().cloned() else { continue };
+            let header = |n: &str| head.iter().find_map(|l| l.split_once(": ").filter(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.trim_matches('"').to_string()));
+            let mut body = vec![0; header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0)];
+            r.read_exact(&mut body).unwrap();
+            let me = header("authorization").and_then(|t| devices.iter().find(|(_, d)| t == format!("Bearer {d}")).map(|d| d.0));
+            let route = first.rsplit_once(' ').unwrap().0;
+            let mut reply = |status: u16, body: &[u8]| {
+                let _ = write!(stream, "HTTP/1.1 {status} X\r\nConnection: close\r\nX-Version: {version}\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = stream.write_all(body);
+            };
+            match (route, me) {
+                ("GET /api/estado", _) => reply(200, format!(r#"{{"app":"finanzillo","libre":{}}}"#, devices.is_empty()).as_bytes()),
+                ("POST /api/alta" | "POST /api/enlazar", _) => {
+                    if route.ends_with("enlazar") && !String::from_utf8_lossy(&body).contains("ABCD2345") {
+                        reply(403, r#"{"error":"El código no es correcto"}"#.as_bytes());
+                        continue;
+                    }
+                    born += 1;
+                    devices.push((born, format!("token{born}")));
+                    reply(200, format!(r#"{{"token":"token{born}"}}"#).as_bytes());
+                }
+                (_, None) => reply(401, b"{}"),
+                ("POST /api/codigo", _) => reply(200, br#"{"codigo":"ABCD2345","hasta":1800000000000}"#),
+                ("GET /api/aparatos", Some(me)) => {
+                    let l: Vec<_> = devices.iter().map(|(id, _)| serde_json::json!({ "id": id, "nombre": "PC", "alta": 1800000000000_i64, "visto": 1800000000000_i64, "yo": *id == me })).collect();
+                    reply(200, serde_json::json!(l).to_string().as_bytes());
+                }
+                ("GET /api/datos", _) if version == 0 => reply(204, b""),
+                ("GET /api/datos", _) if header("if-none-match") == Some(version.to_string()) => reply(304, b""),
+                ("GET /api/datos", _) => reply(200, &data),
+                ("PUT /api/datos", _) if header("if-match") != Some(version.to_string()) => reply(412, b""),
+                ("PUT /api/datos", _) => {
+                    assert!(body.starts_with(b"FZL1"), "solo sube lo cifrado");
+                    (version, data) = (version + 1, body);
+                    let v = format!(r#"{{"version":{version}}}"#);
+                    let _ = write!(stream, "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{v}", v.len());
+                }
+                ("DELETE /api/yo", Some(me)) => {
+                    devices.retain(|d| d.0 != me);
+                    reply(204, b"");
+                }
+                ("DELETE /api/todo", _) => {
+                    reply(204, b"");
+                    (version, data) = (0, Vec::new());
+                    devices.clear();
+                }
+                (r, _) => {
+                    let id = r.strip_prefix("DELETE /api/aparatos/").and_then(|i| i.parse::<usize>().ok()).expect("ruta conocida");
+                    devices.retain(|d| d.0 != id);
+                    reply(204, b"");
+                }
+            }
+        }
+    });
+    url
+}
+
+impl Bench {
+    /// Dibuja hasta que se cumpla (la red contesta desde otro hilo).
+    fn until(&mut self, what: &str, f: impl Fn(&Workspace) -> bool) {
+        for _ in 0..400 {
+            self.frame(vec![]);
+            if f(&self.ws) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // La nube de verdad se deja vacía para la próxima.
+        if let Some(l) = self.ws.core.cloud_link() {
+            let _ = crate::nube::wipe(&l);
+        }
+        panic!("{}: no llega «{what}». Nube: {}. Avisos: {}", self.device, self.ws.cloud_text(), self.toasts());
+    }
+
+    fn sync(&mut self) {
+        self.frame(vec![]);
+        self.ws.sync_now();
+        self.until("todo al día", |ws| ws.cloud_text() == "UpToDate");
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.ws.core.recent(99).into_iter().map(|t| t.note).collect();
+        v.sort();
+        v
+    }
+}
+
+fn on(device: &'static str, core: Core) -> Bench {
+    store::DEVICE.set(device);
+    bench(core)
+}
+
+#[test]
+fn dos_aparatos_con_la_nube_en_medio() {
+    let url = cloud();
+    let mut core = empty();
+    spend(&mut core, 1000, "Pan");
+    let mut pc = on("pc", core);
+    pc.ws.cloud_connect(&url, "");
+    pc.until("enlazado", |ws| ws.core.cloud_link().is_some());
+    assert!(store::backups_dir().join("antes-de-enlazar.fzl").exists());
+    pc.until("subido", |ws| ws.cloud_text() == "UpToDate" && ws.core.cloud_link().unwrap().version == 1);
+    let code = crate::nube::new_code(&pc.ws.core.cloud_link().unwrap()).unwrap().0;
+
+    // El segundo ya tenía algo apuntado y otra contraseña.
+    let mut core = empty();
+    spend(&mut core, 700, "Del otro");
+    let mut other = on("otro", core);
+    other.ws.change_password("otra-clave-9").unwrap();
+    other.ws.cloud_connect(&url, "");
+    other.until("pide código", |ws| ws.cloud_error().is_empty() && ws.cloud_needs_code());
+    other.ws.cloud_connect(&url, "XXXX2345");
+    other.until("código malo", |ws| ws.cloud_error().contains("código"));
+    other.ws.cloud_connect(&url, &code);
+    other.until("pide contraseña", |ws| ws.cloud_text() == "Password");
+    other.ws.cloud_adopt("no es esta");
+    other.until("contraseña mala", |ws| ws.cloud_error().contains("contraseña"));
+    other.ws.cloud_adopt(PASS);
+    other.until("al día", |ws| ws.cloud_text() == "UpToDate");
+    assert_eq!(other.notes(), ["Del otro", "Pan"]);
+    assert!(open(PASS).is_ok_and(|c| c.recent(9).len() == 2), "se guarda con la contraseña común");
+    pc.sync();
+    assert_eq!(pc.notes(), ["Del otro", "Pan"]);
+
+    // Cada uno apunta por su lado y uno borra: sube solo, sin pedirlo.
+    spend(&mut pc.ws.core, 100, "Uno");
+    let pan = pc.ws.core.recent(9).into_iter().find(|t| t.note == "Pan").unwrap().id;
+    pc.ws.core.delete_tx(pan).unwrap();
+    let v = pc.ws.core.cloud_link().unwrap().version;
+    pc.until("sube solo", |ws| ws.core.cloud_link().unwrap().version > v && ws.cloud_text() == "UpToDate");
+    spend(&mut other.ws.core, 200, "Dos");
+    // Con un diálogo abierto no se junta: lo que se edita no cambia de número.
+    other.ws.modal = Modal::new_tx(&other.ws.core);
+    other.ws.toast_undo("Apuntado", 1);
+    other.ws.sync_now();
+    for _ in 0..30 {
+        other.frame(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(other.notes(), ["Del otro", "Dos", "Pan"]);
+    other.ws.modal = Modal::None;
+    other.until("junta", |ws| ws.core.recent(9).len() == 3 && ws.cloud_text() == "UpToDate");
+    assert!(other.ws.toasts.iter().all(|t| t.undo_tx.is_none()));
+    pc.sync();
+    assert_eq!(pc.notes(), ["Del otro", "Dos", "Uno"]);
+    assert_eq!(pc.notes(), other.notes());
+
+    // Al cerrar sube lo último aunque no haya dado tiempo.
+    spend(&mut pc.ws.core, 300, "Justo antes de cerrar");
+    pc.frame(vec![]);
+    store::DEVICE.set("pc");
+    assert!(pc.ws.save_all());
+    pc.ws.sync_last();
+    // Contraseña nueva en uno mientras el otro ya subió algo.
+    store::DEVICE.set("otro");
+    other.ws.change_password("nueva-clave-3").unwrap();
+    other.sync();
+    assert!(other.notes().contains(&"Justo antes de cerrar".to_string()));
+    pc.frame(vec![]);
+    pc.ws.sync_now();
+    pc.until("pide la nueva", |ws| ws.cloud_text() == "Password");
+    pc.ws.cloud_adopt("nueva-clave-3");
+    pc.until("al día", |ws| ws.cloud_text() == "UpToDate");
+    assert!(open("nueva-clave-3").is_ok());
+
+    // Quitar y vaciar.
+    let l = pc.ws.core.cloud_link().unwrap();
+    let him = crate::nube::devices(&l).unwrap().into_iter().find(|d| !d.yo).unwrap().id;
+    pc.ws.cloud_remove(him).unwrap();
+    pc.until("quitado", |ws| matches!(ws.modal, Modal::Devices(_)));
+    pc.key(Key::Escape, Modifiers::NONE);
+    other.frame(vec![]);
+    other.ws.sync_now();
+    other.until("desenlazado", |ws| ws.cloud_text() == "Unlinked");
+    pc.ws.cloud_wipe().unwrap();
+    pc.until("vaciada", |ws| ws.core.cloud_link().is_none());
+    assert_eq!(pc.notes().len(), 4);
+    assert!(crate::nube::is_free(&url).unwrap());
+}
+
+#[test]
+fn sin_nube_se_sigue_trabajando() {
+    let mut b = bench(empty());
+    // Nadie escucha en ese puerto.
+    let l = finanzillo_motor::sync::Link { url: "http://127.0.0.1:9".into(), token: "t".into(), version: 0 };
+    b.ws.core.set_cloud_link(Some(&l)).unwrap();
+    spend(&mut b.ws.core, 100, "Sin red");
+    b.until("sin conexión", |ws| ws.cloud_text() == "Offline");
+    assert!(b.ws.save_now());
+    b.ws.sync_last();
+    assert_eq!(open(PASS).unwrap().recent(9).len(), 1);
+    b.ws.view = View::Ajustes;
+    b.frame(vec![]);
+    // Importar otra base corta el enlace.
+    let path = store::data_dir().join("otra.db");
+    crate::demo::write(&path).unwrap();
+    b.ws.import_database(&path).unwrap();
+    assert!(b.ws.core.cloud_link().is_none() && b.ws.core.recent(99).len() > 20);
 }

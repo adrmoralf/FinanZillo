@@ -1,14 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod db;
-mod demo;
 mod hello;
-mod ledger;
-mod nomina;
+mod nube;
 mod store;
 mod ui;
-mod util;
+
+use finanzillo_motor::{db, demo, ledger, nomina, util};
 
 /// `finanzillo --dump <base.db> <mes>…`: vuelca cálculos en JSON para
 /// compararlos con otra implementación (verificación de paridad; no abre ventana).

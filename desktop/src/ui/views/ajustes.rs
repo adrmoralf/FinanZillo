@@ -84,6 +84,9 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
             }
         });
 
+        section(ui, "iPhone y nube", "Lo mismo en el PC y en el iPhone. La nube es tuya (una cuenta gratuita de Cloudflare) y solo guarda el archivo ya cifrado: ni ella puede leerlo.");
+        crate::ui::sincro::section(ws, ui);
+
         section(ui, "Apariencia", "");
         ui.horizontal(|ui| {
             let mut idx = if ws.dark { 0 } else { 1 };
@@ -177,7 +180,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                 if let Some(path) = dlg.pick_file() {
                     ws.modal = Modal::Confirm {
                         title: "¿Sustituir todos los datos?".into(),
-                        body: format!("Se reemplazará todo lo que hay en la app por el contenido de {}. Antes se guarda una copia de lo actual en la carpeta de copias.", path.display()),
+                        body: format!("Se reemplazará todo lo que hay en la app por el contenido de {}. Antes se guarda una copia de lo actual en la carpeta de copias.{}", path.display(), if ws.core.cloud_link().is_some() { " Este PC dejará de sincronizarse con el iPhone." } else { "" }),
                         button: "Sustituir".into(),
                         action: Confirm::ReimportWeb(path),
                     };

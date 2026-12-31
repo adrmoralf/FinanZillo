@@ -1,0 +1,31 @@
+[package]
+name = "finanzillo-motor"
+version = "2.1.0"
+edition = "2024"
+description = "Motor de FinanZillo: datos, cifrado, cálculos y sincronización (PC e iPhone)"
+license = "MIT"
+publish = false
+workspace = "../desktop"
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled", "serialize", "backup", "functions"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+getrandom = "0.3"
+zeroize = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Leer nóminas en PDF (texto con posición), sin red y en memoria.
+pdf-extract = "0.9"
+
+# Precios de inversiones. En el navegador los pide la propia web.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq = { version = "3", features = ["json"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rusqlite = { version = "0.44", features = ["wasm-bindgen"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "wasmbind"] }
+getrandom = { version = "0.3", features = ["wasm_js"] }
+# La versión 0.2 llega por dependencias: también necesita el azar del navegador.
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }

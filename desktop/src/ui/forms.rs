@@ -152,6 +152,9 @@ pub enum Confirm {
     DeleteGoal(i64),
     DeletePayslip(i64),
     ReimportWeb(std::path::PathBuf),
+    CloudUnlink,
+    CloudRemove(i64),
+    CloudWipe,
 }
 
 pub enum Modal {
@@ -173,6 +176,9 @@ pub enum Modal {
     PayrollImport(Box<super::views::nominas::ImportState>),
     /// Ficha de una nómina.
     Payslip { id: i64 },
+    /// Código y pasos para enlazar el iPhone.
+    LinkCode(super::sincro::CodeDialog),
+    Devices(super::sincro::DevicesDialog),
     Confirm { title: String, body: String, button: String, action: Confirm },
 }
 
@@ -1469,6 +1475,9 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
         Modal::Password(f) => {
             title(ui, "Cambiar contraseña");
             ui.label(RichText::new("El archivo se vuelve a cifrar con la nueva. Las copias antiguas siguen con la anterior.").color(pal.muted));
+            if ws.core.cloud_link().is_some() {
+                ui.label(RichText::new("Cambia también para el iPhone: te pedirá la nueva la próxima vez que se sincronice.").color(pal.muted));
+            }
             for (label, v) in [("Contraseña actual", &mut f.current), ("Nueva (mínimo 8)", &mut f.new1), ("Repite la nueva", &mut f.new2)] {
                 field(ui, label);
                 ui.add(egui::TextEdit::singleline(v).password(true).desired_width(f32::INFINITY).font(theme::mono(14.0)).margin(egui::Margin::symmetric(10, 7)));
@@ -1497,6 +1506,8 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
         }
         Modal::PayrollImport(st) => super::views::nominas::import_body(ws, ui, st),
         Modal::Payslip { id } => super::views::nominas::detail_body(ws, ui, *id),
+        Modal::LinkCode(d) => super::sincro::code_body(ws, ui, d),
+        Modal::Devices(d) => super::sincro::devices_body(ws, ui, d),
         Modal::CategoryDetail { id, month } => {
             let id = *id;
             let Some(cat) = ws.cache.categories.iter().find(|c| c.id == id).cloned() else {
@@ -1686,7 +1697,8 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
             let mut close = false;
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if w::button(ui, Some(ic::TRASH), button, Kind::Danger).clicked() {
+                    let icon = if matches!(action, Confirm::CloudUnlink) { ic::LINK_BREAK } else { ic::TRASH };
+                    if w::button(ui, Some(icon), button, Kind::Danger).clicked() {
                         let r: Result<(), String> = match action {
                             Confirm::DeleteTx(id) => ws.core.delete_tx(*id),
                             Confirm::DeleteTransfer(id) => ws.core.delete_transfer(*id),
@@ -1697,8 +1709,13 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                             Confirm::DeleteGoal(id) => ws.core.delete_goal(*id),
                             Confirm::DeletePayslip(id) => ws.core.delete_payslip(*id),
                             Confirm::ReimportWeb(path) => ws.import_database(path),
+                            Confirm::CloudUnlink => ws.cloud_unlink(),
+                            Confirm::CloudRemove(id) => ws.cloud_remove(*id),
+                            Confirm::CloudWipe => ws.cloud_wipe(),
                         };
-                        ws.report(r, Some("Hecho"));
+                        // Lo que va por la red avisa cuando contesta.
+                        let later = matches!(action, Confirm::CloudRemove(_) | Confirm::CloudWipe);
+                        ws.report(r, (!later).then_some("Hecho"));
                         close = true;
                     }
                     if w::button(ui, None, "Cancelar", Kind::Secondary).clicked() {

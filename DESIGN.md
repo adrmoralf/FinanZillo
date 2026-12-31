@@ -346,6 +346,17 @@ Dibujadas a mano, sin rejilla:
 - **Calendario de gasto:** celdas con intensidad de naranja gasto, hoy con contorno de tinta, días futuros solo con filete.
 - **Resto:** barras por día de la semana en tinta al 80 %, sparklines verdes o naranjas según la tendencia y la tira apilada de categorías del mes (12 px, 2 px entre tramos).
 
+## iPhone
+
+El mismo sistema en una mano (`movil/web/app.css`), con las diferencias que pide el teléfono:
+
+- **Navegación:** barra inferior de cinco puestos (Mes, Movimientos, +, Cuentas, Más) en lugar de la lateral; el bloque rojo de lo activo pasa al borde superior del puesto. Las demás secciones cuelgan de «Más», con flecha para volver.
+- **Hojas:** los diálogos suben desde abajo, con Cancelar a la izquierda, el título en el centro y la acción principal arriba a la derecha, donde el teclado no la tapa.
+- **Tamaños:** cuerpo de 16 px como mínimo en los campos (con menos, iOS amplía la página), controles principales de 44–46 px de alto y secundarios de 38 px, márgenes de 18 px y respeto de las zonas seguras.
+- **Lectura de gráficas:** se arrastra el dedo; la cifra se lee en texto encima de la gráfica, nunca debajo del dedo.
+- **Avisos:** uno a la vez, encima de la barra. «Apuntado» sale cuando ya está guardado.
+- **Privacidad:** al salir de la app la pantalla se tapa, para que las cifras no queden en el selector de apps.
+
 ## Do's and Don'ts
 
 ### Do:

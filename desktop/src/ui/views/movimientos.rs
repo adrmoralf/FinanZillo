@@ -295,7 +295,8 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
     }
     let shown = ws.views.mov.shown;
     if cached.as_ref().is_none_or(|c| c.version != version || c.filter != f || c.shown != shown) {
-        cached = Some(query(ws, version, f, shown));
+        let (list, transfers) = ws.core.tx_page(&f, shown);
+        cached = Some(Listing { version, filter: f, shown, list, transfers });
     }
     let Some(found) = cached else { return };
     let (list, transfers) = (&found.list, &found.transfers);
@@ -378,22 +379,4 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
         st.shown += PAGE;
     }
     st.cache = Some(found);
-}
-
-/// Consulta una página del filtro. Si no cabe entero, el último día se deja
-/// para la siguiente: así ninguno sale a medias, con un total que no es el suyo.
-fn query(ws: &Workspace, version: u64, filter: TxFilter, shown: usize) -> Listing {
-    let mut list = ws.core.transactions(&TxFilter { limit: shown, ..filter.clone() });
-    let mut since = String::new();
-    if (list.items.len() as i64) < list.total_count {
-        let last = list.items.last().map(|t| t.date.clone()).unwrap_or_default();
-        if list.items.first().is_some_and(|t| t.date != last) {
-            list.items.retain(|t| t.date != last);
-        }
-        since = list.items.last().map(|t| t.date.clone()).unwrap_or_default();
-    }
-    let only_tx = filter.ty.is_some() || filter.category_id.is_some() || filter.q.is_some() || filter.amount_min.is_some() || filter.amount_max.is_some();
-    let mut transfers = if only_tx { vec![] } else { ws.core.transfers(filter.month.as_deref(), filter.account.as_deref()) };
-    transfers.retain(|t| t.date >= since && filter.from.as_ref().is_none_or(|d| &t.date == d));
-    Listing { version, filter, shown, list, transfers }
 }

@@ -1,7 +1,7 @@
 name: Release
 
 # Al subir una etiqueta vX.Y.Z se compila, se prueba, se genera el instalador
-# con esa versión y se publica la release con el instalador y su SHA-256.
+# con esa versión, la web del iPhone, y se publica todo con su SHA-256.
 on:
   push:
     tags: ["v*"]
@@ -22,7 +22,7 @@ jobs:
 
       - name: Pruebas
         working-directory: desktop
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Compilar
         working-directory: desktop
@@ -42,12 +42,29 @@ jobs:
           $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
           "$h  $($f.Name)" | Out-File -Encoding ascii "target\instalador\SHA256SUMS.txt"
 
+      - name: Web del iPhone
+        uses: ./.github/actions/web-iphone
+
+      - name: Paquete del iPhone
+        shell: pwsh
+        run: |
+          $v = "${{ steps.v.outputs.version }}"
+          $d = "desktop\target\iphone\FinanZillo-$v-iphone"
+          New-Item -ItemType Directory -Force "$d\nube" | Out-Null
+          Copy-Item -Recurse movil\dist "$d\dist"
+          Copy-Item -Recurse movil\nube\src, movil\nube\wrangler.jsonc "$d\nube"
+          Copy-Item movil\README.md "$d\LEEME.md"
+          $zip = "desktop\target\instalador\FinanZillo-$v-iphone.zip"
+          Compress-Archive -Path $d -DestinationPath $zip
+          $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$h  $(Split-Path $zip -Leaf)" | Out-File -Append -Encoding ascii desktop\target\instalador\SHA256SUMS.txt
+
       - name: Publicar la release
         working-directory: desktop
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" target/instalador/*.exe target/instalador/SHA256SUMS.txt \
+          gh release create "$GITHUB_REF_NAME" target/instalador/*.exe target/instalador/*.zip target/instalador/SHA256SUMS.txt \
             --title "FinanZillo $GITHUB_REF_NAME" \
-            --notes "Instalador para Windows 10/11 (x64). Comprueba la suma con SHA256SUMS.txt. Windows puede avisar con SmartScreen la primera vez porque el instalador no está firmado: «Más información» → «Ejecutar de todas formas»."
+            --notes "Instalador para Windows 10/11 (x64) y paquete para el iPhone (guía en LEEME.md, dentro del zip). Comprueba la suma con SHA256SUMS.txt. Windows puede avisar con SmartScreen la primera vez porque el instalador no está firmado: «Más información» → «Ejecutar de todas formas»."

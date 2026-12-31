@@ -1,0 +1,14 @@
+// La nube de FinanZillo: sirve la web del iPhone y guarda el archivo cifrado.
+// Se sube a tu propia cuenta de Cloudflare (plan gratuito): ver movil/README.md.
+{
+  "$schema": "https://unpkg.com/wrangler@4/config-schema.json",
+  "name": "finanzillo",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-01",
+  "assets": { "directory": "../dist", "run_worker_first": ["/api/*"] },
+  "durable_objects": { "bindings": [{ "name": "CAJA", "class_name": "Caja" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Caja"] }],
+  "workers_dev": true,
+  "preview_urls": false,
+  "send_metrics": false
+}

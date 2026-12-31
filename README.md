@@ -5,12 +5,12 @@
 <h1 align="center">FinanZillo</h1>
 
 <p align="center">
-  <b>Tus gastos, ingresos y patrimonio en el PC. En un único archivo cifrado, sin nube ni cuentas.</b><br>
-  App de escritorio nativa para Windows, escrita en Rust. En español y en euros.
+  <b>Tus gastos, ingresos y patrimonio, en el PC y en el iPhone. En un único archivo cifrado que solo abres tú.</b><br>
+  App de escritorio nativa para Windows, escrita en Rust, y la misma app en el iPhone. En español y en euros.
 </p>
 
 <p align="center">
-  <a href="https://github.com/adrmoralf/FinanZillo/releases/latest"><b>⬇ Descargar para Windows</b></a>
+  <a href="https://github.com/adrmoralf/FinanZillo/releases/latest"><b>⬇ Descargar para Windows</b></a> · <a href="movil/README.md"><b>Ponerla en el iPhone</b></a>
 </p>
 
 ![Pantalla del mes: saldo del mes en grande, anillos de gastos e ingresos por categoría, el pulso de gasto de 12 meses y, a la derecha, cuentas, patrimonio y presupuestos](docs/capturas/mes.png)
@@ -19,7 +19,7 @@
 
 ## Qué es
 
-FinanZillo es una app de finanzas personales hecha para usarse a diario: apuntas un gasto en segundos con el teclado y ves de un vistazo cómo va el mes, en qué se va el dinero y cuánto patrimonio tienes. Todo se guarda en tu PC, en **un único archivo cifrado con tu contraseña**. No hay servidor, ni registro, ni sincronización con nadie.
+FinanZillo es una app de finanzas personales hecha para usarse a diario: apuntas un gasto en segundos con el teclado y ves de un vistazo cómo va el mes, en qué se va el dinero y cuánto patrimonio tienes. Todo se guarda en tu PC, en **un único archivo cifrado con tu contraseña**, sin registro ni servidor. Si además la quieres en el iPhone, los dos se sincronizan a través de **tu propia nube**, que solo ve el archivo cifrado.
 
 - **Apuntar en segundos**: `Ctrl+N` abre el movimiento con el importe en grande; escribes el concepto (si ya lo usaste, propone categoría y cuenta), eliges la categoría con un clic o tecleando sus primeras letras y `Ctrl+Enter`. Con «Deshacer» por si acaso. El importe admite cuentas: `12,50+3*2`.
 - **El mes de un vistazo**: saldo del mes, proyección al cierre, media diaria, días sin gastar, **anillos de gastos e ingresos por categoría** (pasa el ratón para resaltar, clic para ver la categoría) y el **pulso**: el gasto diario de los últimos 12 meses dibujado como líneas apiladas (clic en una línea para ir a ese mes).
@@ -31,6 +31,7 @@ FinanZillo es una app de finanzas personales hecha para usarse a diario: apuntas
 - **Renta**: estimación de tu declaración del IRPF por año, con tus nóminas, los intereses de tus cuentas y tus ventas de inversiones (se venden primero las participaciones más antiguas, como pide Hacienda). Te dice si estás obligado a declarar y si te saldrá a pagar o a devolver, y explica el cálculo paso a paso con la escala estatal, la de tu comunidad autónoma (las 15 de régimen común), la del ahorro, el mínimo personal y la reducción por rendimientos del trabajo. Orientativo: no aplica deducciones autonómicas ni familiares.
 - **Objetivos de ahorro** con fecha límite y cuota mensual sugerida.
 - **Vista anual** e **informe mensual** con conclusiones automáticas, exportable a **PDF**, HTML y Markdown.
+- **En el iPhone**, con todas las secciones, sin conexión y con Face ID. Lo que apuntas en un aparato aparece en el otro.
 - **Gastos rápidos** de un clic, etiquetas, filtros y búsqueda, importación y exportación **CSV**, modo privacidad (`Ctrl+H`) y tema claro u oscuro.
 
 ## Capturas
@@ -52,6 +53,10 @@ FinanZillo es una app de finanzas personales hecha para usarse a diario: apuntas
 | ![Ficha de una nómina](docs/capturas/nominas-ficha.png) | ![Recurrentes y suscripciones detectadas](docs/capturas/recurrentes.png) |
 | **Ficha de una nómina**: devengos, deducciones y lo que paga la empresa. | **Recurrentes** y suscripciones detectadas. |
 
+**En el iPhone**
+
+![La app en el iPhone: el mes, un movimiento nuevo, la lista de movimientos y los presupuestos](docs/capturas/iphone.png)
+
 <p align="center"><img src="docs/capturas/bloqueo.png" width="480" alt="Pantalla de desbloqueo con contraseña"></p>
 
 ## Privacidad y seguridad
@@ -61,7 +66,8 @@ FinanZillo es una app de finanzas personales hecha para usarse a diario: apuntas
 - Se guarda solo (y de forma atómica) y guarda una **copia cifrada** por día en `%APPDATA%\FinanZillo\copias` (las 30 últimas), que se pone al día mientras usas la app. Puedes añadir una carpeta externa, por ejemplo de OneDrive: las copias siguen cifradas.
 - Se bloquea con `Ctrl+L` y tras 15 minutos sin uso (configurable).
 - **Entrar con el PIN de Windows** (opcional, en Ajustes): Windows Hello (PIN, huella o cara) firma con una clave guardada en el chip de seguridad del equipo y de esa firma sale la clave que abre el archivo. El PIN no se guarda en ningún sitio y la contraseña sigue valiendo siempre.
-- La única conexión a internet es para los **precios de inversiones** que tú añadas (Yahoo Finance o CoinGecko). Sin inversiones con precio en vivo, la app no sale a la red.
+- La app solo sale a internet para los **precios de inversiones** que tú añadas (Yahoo Finance o CoinGecko) y, si enlazas el iPhone, para hablar con **tu nube**. Sin ninguna de las dos cosas no sale a la red.
+- **Tu nube** es un servidor en tu propia cuenta gratuita de Cloudflare. Recibe el mismo archivo ya cifrado (rechaza cualquier otra cosa), y la contraseña no se envía. Cada aparato entra con su propio permiso, que se da con un código de un solo uso y se puede quitar. Protege esa cuenta con la verificación en dos pasos: [qué protege y qué no](movil/README.md#seguridad-qué-protege-y-qué-no).
 - Lo que **exportas** (CSV, HTML, PDF) no va cifrado: guárdalo donde corresponda.
 - De las **nóminas** solo se guardan los datos económicos y laborales, dentro del archivo cifrado. El PDF no se copia y el DNI, el número de la Seguridad Social y la cuenta bancaria no se leen.
 
@@ -72,6 +78,10 @@ FinanZillo es una app de finanzas personales hecha para usarse a diario: apuntas
 3. Al abrir FinanZillo por primera vez, crea tu contraseña: se crea un archivo de datos nuevo y vacío, con unas categorías de partida. Puedes importar un CSV de tu banco (Ajustes) o una base de FinanZillo que ya tuvieras.
 
 Desinstalar no borra tus datos. Requisitos: Windows 10 u 11 de 64 bits.
+
+### En el iPhone
+
+Se instala desde Safari, sin App Store ni cuenta de desarrollador, y no caduca. Necesita iOS 18 para Face ID y una cuenta gratuita de Cloudflare. Los pasos están en [movil/README.md](movil/README.md).
 
 ### Probar con datos de ejemplo
 
@@ -99,7 +109,7 @@ Necesitas [Rust](https://rustup.rs) (toolchain MSVC) y, para el instalador, [Inn
 
 ```bash
 cd desktop
-cargo test                 # pruebas: cifrado, cálculos, recurrentes, intereses, CSV, informe…
+cargo test --workspace     # pruebas: cifrado, cálculos, sincronización, nóminas, CSV, pantallas…
 cargo run                  # versión de desarrollo
 cargo build --release      # target/release/finanzillo.exe
 "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" installer\finanzillo.iss   # → target/instalador/
@@ -107,17 +117,11 @@ cargo build --release      # target/release/finanzillo.exe
 
 Las releases se generan solas: al subir una etiqueta `vX.Y.Z`, GitHub Actions prueba, compila, crea el instalador y publica la release ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
 
-Estructura de `desktop/src`:
-
-| Módulo | Qué hace |
+| Carpeta | Qué hace |
 |---|---|
-| `store.rs` | Cifrado y formato del archivo, escritura atómica, copias |
-| `db.rs` | Esquema SQLite, migraciones, memoria ↔ bytes, importación |
-| `ledger/` | Lógica: movimientos, cuentas e intereses, recurrentes, análisis, inversiones, nóminas, CSV, informe |
-| `nomina/` | Lectura de nóminas en PDF (texto con posición) y formatos aprendidos |
-| `ui/` | Interfaz con [egui](https://github.com/emilk/egui): tema, componentes, gráficas, vistas y diálogos |
-| `hello.rs` | Desbloqueo con el PIN de Windows (Windows Hello) |
-| `demo.rs` | Datos de demostración ficticios |
+| `motor/` | Lo que comparten el PC y el iPhone: base de datos (`db.rs`), cifrado (`cifrado.rs`), cálculos (`ledger/`), nóminas en PDF (`nomina/`), sincronización (`sync.rs`, `nube.rs`) y datos ficticios (`demo.rs`) |
+| `desktop/` | La app de Windows: interfaz con [egui](https://github.com/emilk/egui) (`ui/`), copias y escritura del archivo (`store.rs`), conexión con la nube (`nube.rs`) y PIN de Windows (`hello.rs`) |
+| `movil/` | La app del iPhone y su servidor: ver [movil/README.md](movil/README.md) |
 
 ## Diseño
 

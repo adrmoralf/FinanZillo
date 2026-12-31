@@ -17,9 +17,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Pruebas
-        run: cargo test --locked
+        run: cargo test --workspace --locked
       - name: Compilación de release
         run: cargo build --release --locked
+      - name: Web del iPhone
+        uses: ./.github/actions/web-iphone
 
   secretos:
     # Ningún secreto ni credencial en el código ni en el historial.

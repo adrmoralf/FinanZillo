@@ -25,3 +25,9 @@ copias/
 .claude/settings.local.json
 .vscode/
 .idea/
+
+# Web del iPhone generada
+movil/dist/
+node_modules/
+.wrangler/
+.dev.vars

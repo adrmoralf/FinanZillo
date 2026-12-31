@@ -1,5 +1,6 @@
 pub mod charts;
 pub mod forms;
+mod sincro;
 pub mod theme;
 pub mod views;
 pub mod widgets;

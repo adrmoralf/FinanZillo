@@ -5,7 +5,7 @@
 #define AppName "FinanZillo"
 ; La versión puede venir de fuera (ISCC /DAppVersion=2.1.0), como hace la release.
 #ifndef AppVersion
-  #define AppVersion "2.0.1"
+  #define AppVersion "2.1.0"
 #endif
 #define AppExe "finanzillo.exe"
 

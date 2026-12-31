@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use finanzillo_motor::colores;
+
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Visuals};
 
 #[derive(Clone, Copy, Debug)]
@@ -208,65 +210,14 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     ctx.set_style_of(if dark { egui::Theme::Dark } else { egui::Theme::Light }, style);
 }
 
-/// Paleta industrial de la casa: los bloques de la funda y tonos derivados.
-/// Cada color guardado (los de la web) se pinta con su equivalente.
-const INDUSTRIAL: [(u32, u32); 17] = [
-    (0x2a78d6, 0x5b8cff), // azul
-    (0x1baf7a, 0x2fd1a0), // verde agua
-    (0xeda100, 0xffd23f), // amarillo
-    (0x008300, 0x9be15d), // verde lima (derivado)
-    (0x4a3aa7, 0xb98cff), // violeta
-    (0xe34948, 0xff5a36), // rojo señal
-    (0xe87ba4, 0xff8fb1), // rosa (derivado)
-    (0xeb6834, 0xff9a3d), // naranja (derivado)
-    (0x1c5cab, 0x9ec0ff), // azul claro (derivado)
-    (0xc98500, 0xffe68a), // amarillo claro (derivado)
-    (0x898781, 0x8b8b90), // gris industrial
-    // Tonos extra (derivados de los bloques) para cuando hay más categorías que
-    // huecos: sin color guardado propio, solo se asignan si los anteriores se agotan.
-    (0xf4f4f2, 0xe6e6e1), // blanco de la funda
-    (0x9a7cff, 0xdcc8ff), // violeta claro
-    (0x5fd6b0, 0x9af0d4), // verde agua claro
-    (0x2f5cff, 0x3d6bff), // azul intenso
-    (0xc8743a, 0xd08a4e), // cobre
-    (0xb8c25a, 0xc9d16a), // oliva
-];
-
-fn rgb_of(v: u32) -> (f32, f32, f32) {
-    (((v >> 16) & 255) as f32, ((v >> 8) & 255) as f32, (v & 255) as f32)
-}
-
-fn dist(a: u32, b: u32) -> f32 {
-    let ((r1, g1, b1), (r2, g2, b2)) = (rgb_of(a), rgb_of(b));
-    (r1 - r2).powi(2) + (g1 - g2).powi(2) + (b1 - b2).powi(2)
-}
-
 thread_local! {
     /// id de categoría → hueco de la paleta industrial asignado.
     static SLOTS: std::cell::RefCell<std::collections::HashMap<i64, u32>> = std::cell::RefCell::new(Default::default());
 }
 
-/// Reparte la paleta: cada categoría (la más usada primero) recibe el tono más
-/// cercano a su color guardado que siga libre, para que dos categorías no
-/// compartan color aunque en los datos tengan el mismo. Gastos e ingresos se
-/// reparten por separado (nunca se ven juntos en la misma gráfica).
-pub fn assign_category_slots(cats: &[(i64, String, String, i64)]) {
-    let mut map = std::collections::HashMap::new();
-    for ty in ["gasto", "ingreso"] {
-        // Las más usadas eligen primero; las archivadas (uso negativo) van al final.
-        let mut list: Vec<&(i64, String, String, i64)> = cats.iter().filter(|c| c.2 == ty).collect();
-        list.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)));
-        let mut used: Vec<u32> = Vec::new();
-        for (id, hexstr, _, _) in list {
-            let v = u32::from_str_radix(hexstr.trim().trim_start_matches('#'), 16).unwrap_or(0x898781);
-            let mut order: Vec<&(u32, u32)> = INDUSTRIAL.iter().collect();
-            order.sort_by(|a, b| dist(v, a.0).total_cmp(&dist(v, b.0)));
-            let pick = order.iter().find(|x| !used.contains(&x.1)).map(|x| x.1).unwrap_or(order[0].1);
-            used.push(pick);
-            map.insert(*id, pick);
-        }
-    }
-    SLOTS.with(|s| *s.borrow_mut() = map);
+/// Reparte la paleta entre las categorías (ver `motor::colores`).
+pub fn assign_category_slots(cats: &[crate::ledger::Category]) {
+    SLOTS.with(|s| *s.borrow_mut() = colores::assign(cats));
 }
 
 /// Color de una categoría concreta (su hueco asignado; si no lo tiene, por su color).
@@ -280,21 +231,7 @@ pub fn cat_color_for(id: impl Into<Option<i64>>, hexstr: &str) -> Color32 {
 
 /// Color de una categoría en la paleta industrial (el más parecido si es uno propio).
 pub fn cat_color(hexstr: &str) -> Color32 {
-    let s = hexstr.trim().trim_start_matches('#');
-    let v = u32::from_str_radix(s, 16).unwrap_or(0x898781);
-    let (r, g, b) = rgb_of(v);
-    let ind = INDUSTRIAL
-        .iter()
-        .min_by(|a, b2| {
-            let d = |x: u32| {
-                let (r2, g2, b2_) = rgb_of(x);
-                (r - r2).powi(2) + (g - g2).powi(2) + (b - b2_).powi(2)
-            };
-            d(a.0).total_cmp(&d(b2.0))
-        })
-        .map(|x| x.1)
-        .unwrap_or(0x8b8b90);
-    let c = hex(ind);
+    let c = hex(colores::paint(hexstr));
     // Sobre papel claro se oscurecen para mantener el contraste.
     if p().dark { c } else { lerp(c, Color32::BLACK, 0.28) }
 }
@@ -304,6 +241,5 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }
 
-/// Paleta para elegir color de categoría (los mismos tonos validados de la web).
-pub const CATEGORY_SWATCHES: [&str; 11] =
-    ["#2a78d6", "#1baf7a", "#eda100", "#008300", "#4a3aa7", "#e34948", "#e87ba4", "#eb6834", "#1c5cab", "#c98500", "#898781"];
+/// Paleta para elegir color de categoría.
+pub use colores::SWATCHES as CATEGORY_SWATCHES;

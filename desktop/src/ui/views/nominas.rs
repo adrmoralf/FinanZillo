@@ -4,7 +4,7 @@
 use egui::{Align, Layout, RichText, Ui, vec2};
 use egui_phosphor::light as ic;
 
-use crate::ledger::payroll::{self, LinkTo, Payslip};
+use crate::ledger::payroll::{self, LinkTo, Payslip, PayslipEntry};
 use crate::nomina::{self, Draft, KINDS, Line, Side, pdf::Page};
 use crate::ui::charts;
 use crate::ui::forms::{Confirm, Modal};
@@ -351,56 +351,19 @@ pub fn import_body(ws: &mut Workspace, ui: &mut Ui, st: &mut ImportState) -> boo
         return false;
     }
     if save {
-        let mut saved = 0;
-        let mut learned = 0;
-        let mut errors = Vec::new();
-        let account = st.account.clone();
-        // Primero las que casan mejor con un ingreso, para que ninguna se
-        // quede con el de otra.
-        let mut order: Vec<(i64, usize)> = Vec::new();
-        for (i, it) in st.items.iter().enumerate().filter(|(_, it)| it.include) {
-            let d = it.form.to_draft();
-            if d.missing().is_empty() {
-                let diff = match it.link {
-                    LinkTo::Auto => ws.core.payslip_match(it.id.or(it.dup), &d).map_or(i64::MAX, |t| (t.amount_cents - d.net_cents).abs()),
-                    _ => -1,
-                };
-                order.push((diff, i));
-            }
-        }
-        order.sort();
-        let mut done = Vec::new();
-        for (_, i) in order {
-            let it = &st.items[i];
-            let d = it.form.to_draft();
-            let source = if it.source.is_empty() { "aprendido".to_string() } else { it.source.clone() };
-            let id = it.id.or_else(|| ws.core.payslip_duplicate(&d).filter(|_| it.dup.is_some() || it.repeated));
-            match ws.core.save_payslip(id, &d, &source, &account, it.link) {
-                Ok(_) => {
-                    saved += 1;
-                    done.push(i);
-                }
-                Err(e) => {
-                    errors.push(if multi { format!("{}: {e}", it.label) } else { e });
-                    continue;
-                }
-            }
-            // Formato nuevo: aprender de lo que se ha rellenado.
-            if it.source.is_empty() {
-                if let Some(page) = &it.page {
-                    let name = if d.employer.is_empty() { format!("Formato {}", ws.core.payroll_templates().len() + 1) } else { d.employer.clone() };
-                    let t = nomina::learn(page, &d, &name);
-                    if t.rules.len() >= 3 && ws.core.save_payroll_template(&t).is_ok() {
-                        learned += 1;
-                    }
-                }
-            }
-        }
-        if !errors.is_empty() {
+        let picked: Vec<usize> = st.items.iter().enumerate().filter(|(_, it)| it.include).map(|(i, _)| i).collect();
+        let entries: Vec<PayslipEntry> = picked
+            .iter()
+            .map(|i| &st.items[*i])
+            .map(|it| PayslipEntry { id: it.id, draft: it.form.to_draft(), source: it.source.clone(), page: it.page.clone(), link: it.link, replace: it.dup.is_some() || it.repeated })
+            .collect();
+        let done = ws.core.save_payslips(&entries, &st.account);
+        let (saved, learned) = (done.saved.len(), done.learned);
+        if !done.errors.is_empty() {
+            let errors: Vec<String> = done.errors.into_iter().map(|(i, e)| if multi { format!("{}: {e}", st.items[picked[i]].label) } else { e }).collect();
             // Las guardadas salen de la lista: quedan solo las que fallaron.
-            done.sort();
-            for i in done.into_iter().rev() {
-                st.items.remove(i);
+            for i in done.saved.into_iter().rev() {
+                st.items.remove(picked[i]);
             }
             st.sel = 0;
             st.error = if saved > 0 { format!("Guardadas {saved}. Faltan: {}", errors.join(" · ")) } else { errors.join(" · ") };

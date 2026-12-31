@@ -3,6 +3,7 @@
 //! FZ_SHOTS          lista: inicio,mes,movimientos,…,mes:claro,mes:nuevo
 //! FZ_SHOT_DIR       carpeta de salida de los PNG
 //! FZ_OCULTO         capturas con los importes ocultos
+//! FZ_NUBE           dirección para «ajustes:conectar», «:codigo», «:aparatos» y «:sincroniza»
 
 use super::forms::Modal;
 use super::workspace::{View, Workspace};
@@ -113,6 +114,13 @@ impl Shots {
                 "cuenta" => ws.cache.accounts.iter().find(|a| a.apy > 0.0).or(ws.cache.accounts.first()).map(|a| Modal::edit_account(&ws.core, a)).unwrap_or(Modal::None),
                 _ => Modal::None,
             };
+            match opt {
+                "conectar" => ws.cloud_connect(&std::env::var("FZ_NUBE").unwrap_or_default(), &std::env::var("FZ_NUBE_CODIGO").unwrap_or_default()),
+                "codigo" => ws.open_code(),
+                "aparatos" => ws.open_devices(),
+                "sincroniza" => ws.sync_now(),
+                _ => {}
+            }
             ws.toasts.clear();
             if opt == "apunte" {
                 // Diálogo nuevo con datos: importe con cuenta y concepto conocido.
@@ -446,6 +454,26 @@ impl Shots {
             }
         }
         if f < 20 + 14 * pts.len() as u32 + 4 {
+            self.wait = 1;
+        }
+    }
+
+    /// Los pasos con la nube esperan su respuesta (hasta 8 segundos).
+    pub fn cloud(&mut self, ws: &Workspace) {
+        let Some(opt) = self.current().and_then(|c| c.split_once(':')).map(|c| c.1) else { return };
+        let ready = match (opt, &ws.modal) {
+            ("conectar" | "sincroniza", _) => !matches!(ws.cloud_text().as_str(), "Working") || !ws.cloud_error().is_empty(),
+            ("codigo", Modal::LinkCode(d)) => d.shown().is_some_and(|c| {
+                if self.wait == 8 {
+                    eprintln!("código: {c}");
+                }
+                true
+            }),
+            ("aparatos", Modal::Devices(d)) => d.shown(),
+            _ => return,
+        };
+        self.script_frame += 1;
+        if !ready && self.script_frame < 480 {
             self.wait = 1;
         }
     }

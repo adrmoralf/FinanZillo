@@ -66,8 +66,8 @@ pub struct Cache {
 
 pub struct Workspace {
     pub core: Core,
-    sealer: Sealer,
-    saved_version: u64,
+    pub(super) sealer: Sealer,
+    pub(super) saved_version: u64,
     seen_version: u64,
     last_change: f64,
     pub last_saved: Option<String>,
@@ -95,7 +95,9 @@ pub struct Workspace {
     prices_errors: String,
     /// PDF del informe generándose en otro hilo.
     pub pdf_rx: Option<Receiver<Result<PathBuf, String>>>,
-    ctx: egui::Context,
+    pub(super) ctx: egui::Context,
+    /// Enlace con el iPhone.
+    pub(super) cloud: super::sincro::Cloud,
     pub search_rx: Option<Receiver<Vec<SymbolHit>>>,
     /// Activación del PIN de Windows en curso (pide el PIN en otro hilo).
     pub hello_rx: Option<Receiver<Result<(), String>>>,
@@ -103,6 +105,14 @@ pub struct Workspace {
     last_input: f64,
     last_pending: f64,
     show_help: bool,
+}
+
+/// Cifra la base entera y la escribe en el archivo de datos.
+fn write_file(core: &mut Core, sealer: &Sealer) -> Result<(), String> {
+    let plain = db::to_bytes(&mut core.conn).map_err(|e| e.to_string())?;
+    let sealed = sealer.seal(&plain).map_err(|e| e.to_string());
+    store::wipe(plain);
+    store::write_atomic(&store::data_file(), &sealed?).map_err(|e| e.to_string())
 }
 
 impl Workspace {
@@ -144,6 +154,7 @@ impl Workspace {
             prices_errors: String::new(),
             pdf_rx: None,
             ctx: egui::Context::default(),
+            cloud: Default::default(),
             search_rx: None,
             hello_rx: None,
             lock_requested: false,
@@ -186,13 +197,6 @@ impl Workspace {
 
     // ---------- guardado ----------
 
-    fn write_file(&self, sealer: &Sealer) -> Result<(), String> {
-        let plain = db::to_bytes(&self.core.conn).map_err(|e| e.to_string())?;
-        let sealed = sealer.seal(&plain).map_err(|e| e.to_string());
-        store::wipe(plain);
-        store::write_atomic(&store::data_file(), &sealed?).map_err(|e| e.to_string())
-    }
-
     fn mark_saved(&mut self) {
         self.saved_version = self.core.version;
         self.save_error = None;
@@ -204,7 +208,7 @@ impl Workspace {
         if self.core.version == self.saved_version {
             return true;
         }
-        match self.write_file(&self.sealer) {
+        match write_file(&mut self.core, &self.sealer) {
             Ok(()) => {
                 self.mark_saved();
                 // La copia del día se pone al día cada 10 minutos (y al cerrar).
@@ -264,7 +268,12 @@ impl Workspace {
         }
         let name = format!("importar-{}", chrono::Local::now().format("%Y-%m-%d-%H%M%S"));
         store::safety_copy(&name).map_err(|e| format!("No se pudo hacer la copia previa: {e}"))?;
+        // Estos datos son otros: si siguiera enlazado se juntarían con los de antes.
+        if self.core.cloud_link().is_some() {
+            self.cloud_unlink()?;
+        }
         self.core.replace_all(conn);
+        self.core.set_cloud_link(None)?;
         let _ = self.core.set_setting("app_version", env!("CARGO_PKG_VERSION"));
         self.core.apply_pending();
         self.views = views::ViewStates::default();
@@ -272,21 +281,27 @@ impl Workspace {
     }
 
     pub fn change_password(&mut self, new: &str) -> Result<(), String> {
-        if new.chars().count() < 8 {
-            return Err("La contraseña debe tener al menos 8 caracteres".into());
-        }
         // Primero se guarda con la clave nueva; si falla, todo sigue como estaba.
-        let sealer = Sealer::new(new).map_err(|e| e.to_string())?;
-        self.write_file(&sealer).map_err(|e| format!("No se pudo guardar con la contraseña nueva: sigue valiendo la de antes ({e})"))?;
-        self.sealer = sealer;
+        let old = self.sealer.clone();
+        let base = finanzillo_motor::nube::change_password(&mut self.core, &mut self.sealer, new, &crate::nube::read_base())?;
+        if let Err(e) = write_file(&mut self.core, &self.sealer) {
+            self.sealer = old;
+            return Err(format!("No se pudo guardar con la contraseña nueva: sigue valiendo la de antes ({e})"));
+        }
+        // Si falla, la base vieja aún se puede leer hasta que se suba lo nuevo.
+        let _ = crate::nube::write_base(&base);
         self.mark_saved();
         self.backup();
-        // La clave cambió: el PIN guardaba la anterior y ya no sirve.
+        self.drop_hello("la contraseña ha cambiado");
+        Ok(())
+    }
+
+    /// La clave cambió: el PIN guardaba la anterior y ya no sirve.
+    pub(super) fn drop_hello(&mut self, why: &str) {
         if crate::hello::enabled() {
             crate::hello::disable();
-            self.toast("El desbloqueo con PIN se ha desactivado al cambiar la contraseña: vuelve a activarlo en Ajustes", false);
+            self.toast(format!("El desbloqueo con PIN se ha desactivado porque {why}: vuelve a activarlo en Ajustes"), false);
         }
-        Ok(())
     }
 
     pub fn verify_password(&self, pw: &str) -> bool {
@@ -307,9 +322,7 @@ impl Workspace {
         self.cache.accounts = c.accounts();
         self.cache.portfolio = c.portfolio();
         self.cache.categories = c.categories(true);
-        let slots: Vec<(i64, String, String, i64)> =
-            self.cache.categories.iter().map(|k| (k.id, k.color.clone(), k.ty.clone(), if k.archived { -1 } else { k.usage_count })).collect();
-        theme::assign_category_slots(&slots);
+        theme::assign_category_slots(&self.cache.categories);
         self.cache.templates = c.templates();
         self.cache.key = key;
     }
@@ -517,6 +530,7 @@ impl Workspace {
                         _ => RichText::new("Cifrado · guardando…").color(pal.muted),
                     };
                     ui.label(state.font(theme::mono(10.5)));
+                    super::sincro::sidebar_note(self, ui);
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -617,6 +631,8 @@ impl Workspace {
             self.lock_requested = true;
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(30));
+
+        self.cloud_tick();
 
         self.refresh_cache();
         self.sidebar(ui);
