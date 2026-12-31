@@ -11,8 +11,10 @@ runs:
         # La misma versión que en movil/wasm/Cargo.toml.
         v=$(sed -n 's/^wasm-bindgen = "=\([0-9.]*\)".*/\1/p' movil/wasm/Cargo.toml)
         n=wasm-bindgen-$v-x86_64-pc-windows-msvc
-        curl -sSfL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$v/$n.tar.gz" | tar -xz -C "$RUNNER_TEMP"
-        cygpath -w "$RUNNER_TEMP/$n" >> "$GITHUB_PATH"
+        # Con «D:\…», tar toma la letra por el nombre de otro equipo.
+        d=$(cygpath -u "$RUNNER_TEMP")
+        curl -sSfL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$v/$n.tar.gz" | tar -xz -C "$d"
+        cygpath -w "$d/$n" >> "$GITHUB_PATH"
     - name: Construir
       shell: bash
       run: node movil/construir.mjs
