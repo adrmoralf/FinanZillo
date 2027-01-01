@@ -64,4 +64,6 @@ export const ICONOS = {
   'hash': '\ue2a2',
   'floppy-disk': '\ue248',
   'info': '\ue2ce',
+  'gas-pump': '\ue768',
+  'road-horizon': '\ue838',
 };

@@ -163,7 +163,7 @@ impl Core {
                 &[&month, &r.amount_cents, &r.from_account.trim(), &r.to_account.trim()],
             ),
             "aportacion" => one(
-                "SELECT 1 FROM investment_ops WHERE date LIKE ? AND amount_cents = ? AND investment_id = ? AND type = 'compra' LIMIT 1",
+                "SELECT 1 FROM investment_ops WHERE date LIKE ? AND amount_cents = ? AND investment_id = ? AND (type = 'compra' OR auto = 1) LIMIT 1",
                 &[&month, &r.amount_cents, &r.investment_id.unwrap_or(0)],
             ),
             _ if r.note.trim().is_empty() => one(
@@ -193,6 +193,20 @@ impl Core {
             Some(o) if passed && o.last_applied.as_deref().is_none_or(|m| m < now.as_str()) => Some("El de este mes se apunta al guardar.".into()),
             Some(_) => None,
         }
+    }
+
+    /// Cuándo se apuntaría la primera aportación de una inversión nueva.
+    pub fn plan_hint(day_of_month: i64) -> Option<String> {
+        if !(1..=31).contains(&day_of_month) {
+            return None;
+        }
+        let now = util::current_month();
+        let due = |m: &str| format!("{m}-{:02}", day_of_month.min(util::days_in_month(m) as i64));
+        Some(if due(&now) <= util::today_str() {
+            format!("La de este mes se apunta al guardar. La siguiente, el {}.", util::date_label(&due(&util::add_months(&now, 1))))
+        } else {
+            format!("La primera se apunta el {}.", util::date_label(&due(&now)))
+        })
     }
 
     /// Al reanudar, lo que venció durante la pausa no se apunta de golpe.
@@ -269,22 +283,15 @@ impl Core {
         Ok(())
     }
 
-    /// Precio EUR/ud sin salir a internet: caché → manual → coste medio.
+    /// Precio EUR/ud sin salir a internet: el manual o el último descargado.
     pub fn cached_price_eur(&self, inv_id: i64) -> Option<f64> {
-        let (provider, symbol, units, cost, manual): (String, String, f64, i64, Option<f64>) = self
-            .conn
-            .query_row("SELECT provider, symbol, units, cost_cents, manual_price FROM investments WHERE id = ?", [inv_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })
-            .ok()?;
+        let (provider, symbol, manual): (String, String, Option<f64>) =
+            self.conn.query_row("SELECT provider, symbol, manual_price FROM investments WHERE id = ?", [inv_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()?;
         if provider == "manual" {
             return manual;
         }
         let key = format!("{provider}:{}", symbol.to_lowercase());
-        if let Some(p) = self.conn.query_row("SELECT price FROM price_cache WHERE key = ?", [key], |r| r.get(0)).optional().ok().flatten() {
-            return Some(p);
-        }
-        if units > 0.0 && cost > 0 { Some(cost as f64 / 100.0 / units) } else { None }
+        self.conn.query_row("SELECT price FROM price_cache WHERE key = ?", [key], |r| r.get(0)).optional().ok().flatten()
     }
 
     fn invest_category(&self) -> Option<i64> {
@@ -301,6 +308,7 @@ impl Core {
     /// Materializa recurrentes pendientes y luego intereses de meses cerrados.
     pub fn apply_pending(&mut self) -> usize {
         let a = self.apply_recurring();
+        self.settle_contributions();
         let b = self.apply_interest();
         a + b
     }
@@ -367,16 +375,12 @@ impl Core {
                     return Ok(false);
                 };
                 self.ensure_ops(inv_id)?;
-                // Con el precio de aquel día; sin precio se apunta lo invertido
-                // y las unidades se cuadran después con el bróker.
-                let (ty, units) = match self.price_on(inv_id, date) {
-                    Some(p) => ("compra", rule.amount_cents as f64 / 100.0 / p),
-                    None => ("ajuste", 0.0),
-                };
+                // Queda «en curso», con lo invertido y sin unidades, hasta que
+                // se sepa el precio (`settle_contributions`).
                 self.conn
                     .execute(
-                        "INSERT INTO investment_ops (investment_id, type, units, amount_cents, date) VALUES (?, ?, ?, ?, ?)",
-                        params![inv_id, ty, units, rule.amount_cents, date],
+                        "INSERT INTO investment_ops (investment_id, type, units, amount_cents, date, auto) VALUES (?, 'ajuste', 0, ?, ?, 1)",
+                        params![inv_id, rule.amount_cents, date],
                     )
                     .e()?;
                 self.sync_from_ops(inv_id)?;

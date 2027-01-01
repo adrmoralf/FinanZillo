@@ -14,7 +14,7 @@ file-text gear-six plus minus x caret-left caret-right caret-down eye eye-slash 
 pencil-simple copy trash magnifying-glass funnel-simple check checks warning percent cloud-check cloud-slash
 cloud-arrow-up cloud arrow-clockwise export download-simple upload-simple key scan-smiley sun moon file-pdf prohibit
 arrow-up arrow-down receipt lightbulb notepad device-mobile desktop link play pause squares-four lightning
-share-network plus-square text-align-left tag-simple hash floppy-disk info""".split()
+share-network plus-square text-align-left tag-simple hash floppy-disk info gas-pump road-horizon""".split()
 
 # Latín, puntuación tipográfica, euro, flechas y signos de las cifras.
 LETRAS = "U+0020-007E,U+00A0-017F,U+2010-2015,U+2018-201F,U+2022,U+2026,U+2039,U+203A,U+20AC,U+2122,U+2190-2193,U+2212,U+2248,U+2260,U+2264,U+2265"

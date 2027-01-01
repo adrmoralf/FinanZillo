@@ -1,8 +1,8 @@
 // Las pantallas. Cada una devuelve sus nodos y se vuelve a pintar entera
 // cuando cambian los datos.
 import {
-  accion, aviso, barra, bloque, boton, botonIcono, cabeza, campo, cifra, colorPresupuesto, comparte, CORTOS, dato, dec, dia, estado, eur, eurSigno, grupo, h, ic,
-  lista, mayus, MESES, mesLargo, nav, navAnio, navMes, nota, num, numero, oculta, par, partes, pct, sumaMes, tonoCat, vacio,
+  accion, aviso, barra, bloque, boton, botonIcono, cabeza, campo, cifra, colorPresupuesto, comparte, CORTOS, dato, dec, dec1, dia, estado, eur, eurSigno, grupo, h, ic,
+  lista, litro, mayus, MESES, mesLargo, nav, navAnio, navMes, nota, num, numero, oculta, par, partes, pct, sumaMes, tonoCat, vacio,
 } from './base.js';
 import { filaMovimiento, filaTraspaso, hojaAportar, hojaCategoria, hojaCuenta, hojaFicha, hojaInversion, hojaMovimiento, hojaObjetivo, hojaOperaciones, hojaRapidos, hojaRecurrente, usaRapido } from './formularios.js';
 import { anillo, calendario, chispa, meses12, pulso, ritmo, semana, serie } from './graficas.js';
@@ -155,7 +155,7 @@ export function cuentas() {
 export const MAS = [
   ['presupuestos', 'chart-pie-slice', 'Presupuestos', 'Límites, ritmo de gasto y categorías'], ['recurrentes', 'repeat', 'Recurrentes', 'Lo que se apunta solo cada mes'], ['nominas', 'money', 'Nóminas', 'Importar PDF, evolución y coste'],
   ['renta', 'scales', 'Renta', 'Cuánto te saldría la declaración'], ['inversiones', 'chart-line-up', 'Inversiones', 'Fondos, acciones y cripto'], ['objetivos', 'target', 'Objetivos', 'Huchas para metas concretas'],
-  ['anio', 'calendar', 'Año', 'Mes a mes y en qué se fue'], ['informe', 'file-text', 'Informe', 'El mes resumido, para compartir'], ['ajustes', 'gear-six', 'Ajustes', 'Seguridad, nube, copias e importar'],
+  ['anio', 'calendar', 'Año', 'Mes a mes y en qué se fue'], ['gasolina', 'gas-pump', 'Gasolina', 'Lo que gasta el coche a los 100 km'], ['informe', 'file-text', 'Informe', 'El mes resumido, para compartir'], ['ajustes', 'gear-six', 'Ajustes', 'Seguridad, nube, copias e importar'],
 ];
 export function mas() {
   return [cabeza('Más', botonIcono('lock-simple', 'Bloquear', () => nav.bloquea())), MAS.map(([v, icono, t, d]) => h('button', { type: 'button', class: 'opcion', onclick: () => nav.ir(v) }, ic(icono), h('span', { class: 'crece' }, h('b', null, t), h('span', null, d)), ic('caret-right', 'apagado')))];
@@ -239,7 +239,9 @@ export function inversiones() {
   const fila = (i) => {
     const hora = i.price_source || i.price_fetched_at?.slice(0, 16);
     const quien = i.provider === 'manual' ? 'manual' : i.symbol;
-    const sub = i.cerrada ? `${quien} · sin participaciones` : `${quien} · ${dec(i.units, 4)} ud · ${i.price_eur ? `${i.price_eur.toFixed(2).replace('.', ',')} €` : 'sin precio'}${hora ? ` · ${hora}` : ''}`;
+    const curso = i.pending_cents > 0 ? `${oculta(eur(i.pending_cents))} en curso · ` : '';
+    const tiene = i.units > 0 ? `${dec(i.units, 4)} ud · ${curso}` : curso || 'sin compras todavía · ';
+    const sub = i.cerrada ? `${quien} · sin participaciones` : `${quien} · ${tiene}${i.price_eur ? `${i.price_eur.toFixed(2).replace('.', ',')} €` : 'sin precio'}${hora ? ` · ${hora}` : ''}`;
     return h('div', { class: 'fila' }, h('button', { type: 'button', class: 'crece fila-flex', onclick: () => hojaInversion(i) }, h('span', { class: 'crece' }, h('span', { class: 'n corta', estilo: { display: 'block' } }, i.name), h('span', { class: 'd', estilo: { display: 'block' } }, sub)),
       !i.cerrada && chispa(i.history.map((x) => x[1])), h('span', { class: 'i' }, i.cerrada ? '' : oculta(i.value_cents === null ? '—' : eur(i.value_cents)), i.ganancia !== null && h('small', { class: i.ganancia < 0 ? 't-mal' : 't-bien' }, oculta(eurSigno(i.ganancia))))),
     botonIcono('notepad', `Compras y ventas de ${i.name}`, () => hojaOperaciones(i)));
@@ -302,6 +304,39 @@ export function anio() {
     }), h('tr', { class: 'fuerte' }, h('td', null, 'Total'), celda(y.ingresos_cents), celda(y.gastos_cents), celda(y.ingresos_cents - y.gastos_cents))))),
     bloque('En qué se fue el año', null, y.by_category.length ? y.by_category.map((c) => h(c.id === null ? 'div' : 'button', { type: c.id === null ? null : 'button', class: 'fila', estilo: { display: 'block' }, onclick: c.id === null ? null : () => hojaFicha(c.id, mesFicha) },
       h('span', { class: 'entre' }, h('span', { class: 'corta' }, c.name), h('span', { class: 'mono', estilo: { 'font-size': '14px' } }, oculta(num(c.total_cents)), h('span', { class: 'apagado' }, ` ${pct(c.total_cents, y.gastos_cents)}%`))), barra(c.total_cents / max, c.id === null ? 'var(--muted)' : tonoCat(c.id)))) : pista('Sin gastos este año.', aire)),
+  ];
+}
+
+// ---------- gasolina ----------
+
+const nuevoRepostaje = (g) => {
+  const u = g.fills[0]?.tx; const c = u ? null : pide('sugerir', { nota: 'Gasolina', tipo: 'gasto' });
+  hojaMovimiento({ gasolina: { nota: u?.note || 'Gasolina', cat: u ? u.category_id : c.categoria, cuenta: u ? u.account : c.conocido ? c.cuenta : estado.cuenta } });
+};
+/** El último repostaje frente a los demás: cuánto es por el precio y cuánto por el consumo. */
+function ultimoRepostaje(c) {
+  if (Math.abs(c.total) < 10) return nota('check', '', 'El último repostaje te ha salido como siempre.');
+  const caro = c.total > 0;
+  return nota(caro ? 'arrow-up' : 'arrow-down', caro ? 't-mal' : 't-bien', h('b', null, `El último te ha salido ${oculta(eur(Math.abs(c.total)))} ${caro ? 'más caro' : 'más barato'} a los 100 km que de media.`),
+    !estado.privado && ` ${eurSigno(c.by_price)} por el precio y ${eurSigno(c.by_use)} por el consumo.`);
+}
+export function gasolina() {
+  const g = pide('gasolina'); const periodo = g.last_year ? 'últimos 12 meses' : 'todo lo apuntado';
+  const con = g.fills.filter((f) => f.c100 !== null).slice(0, 24).reverse(); const o = (v, f) => (v === null ? '—' : f(v)); const miles = (v) => num(Math.round(v) * 100).replace(/,00$/, '');
+  return [
+    nav.vuelta('Gasolina', botonOculta(), botonIcono('plus', 'Nuevo repostaje', () => nuevoRepostaje(g))),
+    !g.fills.length ? vacio('gas-pump', 'Sin repostajes', 'Al apuntar un gasto de gasolina, añade el precio del litro y los km hechos desde el anterior.') : [
+      h('div', { class: 'rotulo' }, `A los 100 km · ${periodo}`), g.c100 === null ? h('div', { class: 'cifra' }, '—') : cifra(g.c100),
+      h('div', { class: 'datos' }, dato('Consumo', o(g.l100, (v) => `${dec1(v)} l`), '', 'a los 100 km'), dato('El litro', o(g.price, (v) => `${litro(v)} €`), '', 'precio medio'),
+        dato('Al mes', o(g.month_cents, (v) => oculta(eur(v))), '', g.month_km === null ? 'con más repostajes' : `unos ${miles(g.month_km)} km`), dato('En total', oculta(eur(g.spent_cents)), '', `${miles(g.litres)} l · ${miles(g.km)} km`)),
+      g.change && ultimoRepostaje(g.change),
+      con.length > 1 && bloque('Euros a los 100 km en cada repostaje', null, serie(con.map((f) => `${Number(f.tx.date.slice(8))} ${CORTOS[partes(f.tx.date)[1] - 1]} ${f.tx.date.slice(2, 4)}`), con.map((f) => f.c100))),
+      bloque('Repostajes', null, g.fills.slice(0, 60).map((f) => h('button', { type: 'button', class: 'fila', onclick: () => hojaMovimiento({ t: f.tx }) },
+        h('span', { class: 'crece' }, h('span', { class: 'n', estilo: { display: 'block' } }, `${dia(f.tx.date)} · ${oculta(eur(f.tx.amount_cents))}`),
+          h('span', { class: 'd', estilo: { display: 'block' } }, [f.tx.fuel_price > 0 && `${litro(f.tx.fuel_price)} €/l`, f.litres !== null && `${dec1(f.litres)} l`, f.tx.fuel_km > 0 && `${miles(f.tx.fuel_km)} km`].filter(Boolean).join(' · '))),
+        f.odd && ic('warning', 't-aviso'), h('span', { class: 'i' }, o(f.c100, (v) => oculta(eur(v))), f.l100 !== null && h('small', null, `${dec1(f.l100)} l/100`))))),
+    ],
+    g.missing.length > 0 && bloque('Sin precio ni km', null, pista('Estos gastos parecen de gasolina. Si recuerdas los datos, ábrelos y complétalos para que cuenten.', aire), g.missing.slice(0, 12).map((t) => filaMovimiento(t, true))),
   ];
 }
 

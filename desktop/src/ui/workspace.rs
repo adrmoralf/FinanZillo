@@ -30,11 +30,12 @@ pub enum View {
     Inversiones,
     Objetivos,
     Anual,
+    Gasolina,
     Informe,
     Ajustes,
 }
 
-pub const NAV: [(View, &str, &str); 12] = [
+pub const NAV: [(View, &str, &str); 13] = [
     (View::Mes, "Mes", ic::CALENDAR_BLANK),
     (View::Movimientos, "Movimientos", ic::LIST_BULLETS),
     (View::Cuentas, "Cuentas", ic::BANK),
@@ -45,6 +46,7 @@ pub const NAV: [(View, &str, &str); 12] = [
     (View::Inversiones, "Inversiones", ic::CHART_LINE_UP),
     (View::Objetivos, "Objetivos", ic::TARGET),
     (View::Anual, "Año", ic::CALENDAR),
+    (View::Gasolina, "Gasolina", ic::GAS_PUMP),
     (View::Informe, "Informe", ic::FILE_TEXT),
     (View::Ajustes, "Ajustes", ic::GEAR_SIX),
 ];
@@ -515,7 +517,7 @@ impl Workspace {
                     ui.painter().text(pos2(rect.left() + 18.0, rect.center().y), Align2::CENTER_CENTER, *icon, theme::icon(18.0), col);
                     ui.painter().text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, *label, theme::medium(14.0), col);
                     let num = if i == 9 { "0".to_string() } else { (i + 1).to_string() };
-                    if hov {
+                    if hov && i < 10 {
                         ui.painter().text(pos2(rect.right() - 14.0, rect.center().y), Align2::RIGHT_CENTER, format!("Ctrl+{num}"), theme::mono(10.0), pal.muted);
                     }
                     if resp.clicked() {

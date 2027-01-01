@@ -570,6 +570,7 @@ impl Core {
             date: util::today_str(),
             tags: String::new(),
             source: "ajuste".into(),
+            ..Default::default()
         })?;
         Ok(diff)
     }

@@ -354,6 +354,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                             date: util::today_str(),
                             tags: t.tags.clone(),
                             source: "escritorio".into(),
+                            ..Default::default()
                         });
                         if let Some(id) = ws.report(r, None) {
                             ws.toast_undo("Repetido con fecha de hoy", id);

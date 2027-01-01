@@ -4,6 +4,7 @@
 pub mod accounts;
 pub mod analysis;
 pub mod csv;
+pub mod fuel;
 pub mod investments;
 pub mod payroll;
 pub mod renta;
@@ -63,6 +64,9 @@ pub struct Tx {
     pub category_name: String,
     pub category_icon: String,
     pub category_color: String,
+    /// Repostaje: milésimas de euro por litro y km hechos (0 = sin dato).
+    pub fuel_price: i64,
+    pub fuel_km: i64,
 }
 
 impl Tx {
@@ -82,6 +86,9 @@ pub struct TxInput {
     pub date: String,
     pub tags: String,
     pub source: String,
+    /// Repostaje (opcional): milésimas de euro por litro y km hechos.
+    pub fuel_price: i64,
+    pub fuel_km: i64,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -143,7 +150,7 @@ pub struct Goal {
 }
 
 const TX_SELECT: &str = "SELECT t.id, t.type, t.amount_cents, t.category_id, t.note, t.account, t.date, t.source, t.tags,
-       COALESCE(c.name, ''), COALESCE(c.icon, ''), COALESCE(c.color, '#898781')
+       COALESCE(c.name, ''), COALESCE(c.icon, ''), COALESCE(c.color, '#898781'), t.fuel_price, t.fuel_km
   FROM transactions t LEFT JOIN categories c ON c.id = t.category_id";
 
 fn tx_from_row(r: &Row) -> rusqlite::Result<Tx> {
@@ -160,6 +167,8 @@ fn tx_from_row(r: &Row) -> rusqlite::Result<Tx> {
         category_name: r.get(9)?,
         category_icon: r.get(10)?,
         category_color: r.get(11)?,
+        fuel_price: r.get(12)?,
+        fuel_km: r.get(13)?,
     })
 }
 
@@ -635,6 +644,7 @@ impl Core {
         } else {
             return err("Fecha no válida");
         };
+        let (fuel_price, fuel_km) = fuel::valid(i);
         Ok(TxInput {
             ty: i.ty.clone(),
             amount_cents: i.amount_cents,
@@ -644,6 +654,8 @@ impl Core {
             date,
             tags: normalize_tags(&i.tags),
             source: if i.source.trim().is_empty() { "escritorio".into() } else { i.source.trim().to_string() },
+            fuel_price,
+            fuel_km,
         })
     }
 
@@ -662,8 +674,8 @@ impl Core {
         let v = self.validate_tx(i)?;
         self.conn
             .execute(
-                "INSERT INTO transactions (type, amount_cents, category_id, note, account, date, source, tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                params![v.ty, v.amount_cents, v.category_id, v.note, v.account, v.date, v.source, v.tags],
+                "INSERT INTO transactions (type, amount_cents, category_id, note, account, date, source, tags, fuel_price, fuel_km) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![v.ty, v.amount_cents, v.category_id, v.note, v.account, v.date, v.source, v.tags, v.fuel_price, v.fuel_km],
             )
             .e()?;
         let id = self.conn.last_insert_rowid();
@@ -678,8 +690,8 @@ impl Core {
         let v = self.validate_tx(i)?;
         self.conn
             .execute(
-                "UPDATE transactions SET type = ?, amount_cents = ?, category_id = ?, note = ?, account = ?, date = ?, tags = ? WHERE id = ?",
-                params![v.ty, v.amount_cents, v.category_id, v.note, v.account, v.date, v.tags, id],
+                "UPDATE transactions SET type = ?, amount_cents = ?, category_id = ?, note = ?, account = ?, date = ?, tags = ?, fuel_price = ?, fuel_km = ? WHERE id = ?",
+                params![v.ty, v.amount_cents, v.category_id, v.note, v.account, v.date, v.tags, v.fuel_price, v.fuel_km, id],
             )
             .e()?;
         self.touch();
@@ -849,6 +861,7 @@ impl Core {
             date: util::today_str(),
             tags: String::new(),
             source: "rapido".into(),
+            ..Default::default()
         })
     }
 
@@ -955,7 +968,7 @@ mod tests {
                 account: "Banco".into(),
                 date: "2026-11-24".into(),
                 tags: "#casa, casa super".into(),
-                source: String::new(),
+                ..Default::default()
             })
             .unwrap();
         let tx = c.transaction(id).unwrap();

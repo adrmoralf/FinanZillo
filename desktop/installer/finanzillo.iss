@@ -3,9 +3,9 @@
 ; Requiere antes:           cargo build --release
 
 #define AppName "FinanZillo"
-; La versión puede venir de fuera (ISCC /DAppVersion=2.1.0), como hace la release.
+; La versión puede venir de fuera (ISCC /DAppVersion=2.2.0), como hace la release.
 #ifndef AppVersion
-  #define AppVersion "2.1.0"
+  #define AppVersion "2.2.0"
 #endif
 #define AppExe "finanzillo.exe"
 

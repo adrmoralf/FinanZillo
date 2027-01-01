@@ -353,6 +353,7 @@ impl Core {
                     date: d.pay_date.clone(),
                     tags: String::new(),
                     source: "nomina".into(),
+                    ..Default::default()
                 })?
             }
         };
@@ -582,7 +583,7 @@ mod tests {
         let nomina = c.resolve_category("Nómina", "ingreso");
         // Ingreso previsto por el recurrente, con un importe aproximado.
         let tx = c
-            .create_tx(&TxInput { ty: "ingreso".into(), amount_cents: 150000, category_id: nomina, note: "Nómina".into(), account: "Banco".into(), date: "2026-03-01".into(), tags: String::new(), source: "recurrente".into() })
+            .create_tx(&TxInput { ty: "ingreso".into(), amount_cents: 150000, category_id: nomina, note: "Nómina".into(), account: "Banco".into(), date: "2026-03-01".into(), tags: String::new(), source: "recurrente".into(), ..Default::default() })
             .unwrap();
         let id = c.save_payslip(None, &draft(149512, "2026-03"), "tabla", "Banco", LinkTo::Auto).unwrap();
         let p = c.payslip(id).unwrap();
@@ -611,7 +612,7 @@ mod tests {
 
     fn income(c: &mut Core, cat: &str, cents: i64, date: &str, source: &str) -> i64 {
         let category_id = c.resolve_category(cat, "ingreso");
-        c.create_tx(&TxInput { ty: "ingreso".into(), amount_cents: cents, category_id, note: cat.into(), account: "Banco".into(), date: date.into(), tags: String::new(), source: source.into() }).unwrap()
+        c.create_tx(&TxInput { ty: "ingreso".into(), amount_cents: cents, category_id, note: cat.into(), account: "Banco".into(), date: date.into(), tags: String::new(), source: source.into(), ..Default::default() }).unwrap()
     }
 
     /// Una nómina nunca cambia un ingreso que no es el suyo.
@@ -679,7 +680,7 @@ mod tests {
         let mut c = Core::new(crate::db::new_memory().unwrap());
         let nomina = c.resolve_category("Nómina", "ingreso");
         for d in ["2026-01-01", "2026-02-01"] {
-            c.create_tx(&TxInput { ty: "ingreso".into(), amount_cents: 100000, category_id: nomina, note: "Nómina".into(), account: String::new(), date: d.into(), tags: String::new(), source: String::new() }).unwrap();
+            c.create_tx(&TxInput { ty: "ingreso".into(), amount_cents: 100000, category_id: nomina, note: "Nómina".into(), account: String::new(), date: d.into(), tags: String::new(), source: String::new(), ..Default::default() }).unwrap();
         }
         assert_eq!(c.payroll_alerts_months(&[]), vec!["2026-01".to_string(), "2026-02".to_string()]);
         c.set_payroll_month_ignored(&["2026-01".to_string()], true).unwrap();

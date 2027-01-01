@@ -104,20 +104,26 @@ pub struct Mapping {
     /// Columna con «gasto», «ingreso» o «transferencia» (la del CSV propio).
     pub tipo: Option<usize>,
     pub etiquetas: Option<usize>,
+    /// Repostajes, solo en el CSV propio.
+    pub precio_litro: Option<usize>,
+    pub km: Option<usize>,
     /// "signo" (la columna de tipo o, si no, el signo) | "gasto" | "ingreso"
     pub mode: String,
 }
 
 impl Mapping {
     pub fn guess(headers: &[String]) -> Self {
+        let exact = |names: &[&str]| headers.iter().position(|h| names.contains(&h.trim().to_lowercase().as_str()));
         Mapping {
             fecha: guess_column(headers, &["fecha", "date", "día", "dia"]),
             importe: guess_column(headers, &["importe", "amount", "cantidad", "monto", "valor"]),
             nota: guess_column(headers, &["nota", "descrip", "concepto", "note"]),
             categoria: guess_column(headers, &["categor", "category"]),
             cuenta: guess_column(headers, &["cuenta", "account", "banco"]),
-            tipo: headers.iter().position(|h| ["tipo", "type"].contains(&h.trim().to_lowercase().as_str())),
+            tipo: exact(&["tipo", "type"]),
             etiquetas: guess_column(headers, &["etiqueta", "tags"]),
+            precio_litro: exact(&["precio_litro"]),
+            km: exact(&["km"]),
             mode: "signo".into(),
         }
     }
@@ -134,6 +140,8 @@ pub struct CsvItem {
     pub account: String,
     pub to_account: String,
     pub tags: String,
+    pub fuel_price: i64,
+    pub fuel_km: i64,
 }
 
 /// Convierte filas en movimientos; devuelve (válidos, nº de filas descartadas).
@@ -153,6 +161,7 @@ pub fn map_rows(rows: &[Vec<String>], m: &Mapping) -> (Vec<CsvItem>, usize) {
             _ if neg => "gasto",
             _ => "ingreso",
         };
+        let (fuel_price, fuel_km) = super::fuel::parse(&get(row, m.precio_litro), &get(row, m.km)).unwrap_or_default();
         let mut it = CsvItem {
             ty: ty.to_string(),
             amount_cents,
@@ -162,6 +171,8 @@ pub fn map_rows(rows: &[Vec<String>], m: &Mapping) -> (Vec<CsvItem>, usize) {
             account: get(row, m.cuenta),
             to_account: String::new(),
             tags: get(row, m.etiquetas),
+            fuel_price,
+            fuel_km,
         };
         if ty == "transferencia" {
             // «Banco → Tarjeta»: hacen falta las dos cuentas.
@@ -179,12 +190,14 @@ pub fn map_rows(rows: &[Vec<String>], m: &Mapping) -> (Vec<CsvItem>, usize) {
 
 impl Core {
     pub fn export_csv(&self) -> String {
-        let mut lines = vec!["fecha;tipo;importe;categoria;nota;cuenta;origen;etiquetas".to_string()];
+        let mut lines = vec!["fecha;tipo;importe;categoria;nota;cuenta;origen;etiquetas;precio_litro;km".to_string()];
         let mut txs = self.transactions(&TxFilter { limit: usize::MAX, ..Default::default() }).items;
         txs.reverse();
+        let some = |v: i64, s: String| if v > 0 { s } else { String::new() };
         for t in txs {
+            let (price, km) = (some(t.fuel_price, super::fuel::price_str(t.fuel_price)), some(t.fuel_km, t.fuel_km.to_string()));
             lines.push(
-                [t.date, t.ty, amount(t.amount_cents), t.category_name, t.note, t.account, t.source, t.tags]
+                [t.date, t.ty, amount(t.amount_cents), t.category_name, t.note, t.account, t.source, t.tags, price, km]
                     .iter()
                     .map(|s| escape(s))
                     .collect::<Vec<_>>()
@@ -203,6 +216,8 @@ impl Core {
                     t.note,
                     format!("{} → {}", t.from_account, t.to_account),
                     "escritorio".into(),
+                    String::new(),
+                    String::new(),
                     String::new(),
                 ]
                 .iter()
@@ -244,6 +259,8 @@ impl Core {
                     date: it.date.clone(),
                     tags: it.tags.clone(),
                     source: "csv".into(),
+                    fuel_price: it.fuel_price,
+                    fuel_km: it.fuel_km,
                 };
                 let (from, to) = if transfer { (it.account.to_lowercase(), it.to_account.to_lowercase()) } else { Default::default() };
                 let key = (it.ty.clone(), it.date.clone(), it.amount_cents, it.note.trim().to_ascii_lowercase(), from, to);

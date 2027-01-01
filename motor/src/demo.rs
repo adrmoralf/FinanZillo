@@ -44,12 +44,14 @@ fn tx(core: &mut Core, ty: &str, cents: i64, category: &str, note: &str, account
         date: date.into(),
         tags: tags.into(),
         source: "demo".into(),
+        ..Default::default()
     });
 }
 
 pub fn build() -> Result<Core, String> {
     let mut core = Core::new(crate::db::new_memory().map_err(|e| e.to_string())?);
     let mut rng = Rng(20261125);
+    let mut fuel = Rng(95);
     let today = util::today();
     let first_month = util::add_months(&util::current_month(), -11);
     let start = util::first_day(&first_month);
@@ -152,7 +154,24 @@ pub fn build() -> Result<Core, String> {
             tx(&mut core, "gasto", rng.range(150, 450), "Restaurante", "Café", "Efectivo", &ds, "");
         }
         if dow < 5 && rng.chance(14) {
-            tx(&mut core, "gasto", rng.range(150, 2200), "Transporte", if rng.chance(70) { "Metro y bus" } else { "Gasolina" }, "Tarjeta", &ds, "");
+            tx(&mut core, "gasto", rng.range(150, 2200), "Transporte", if rng.chance(70) { "Metro y bus" } else { "Aparcamiento" }, "Tarjeta", &ds, "");
+        }
+        // Un depósito cada 19 días, con el precio del litro y los km hechos.
+        if (d - start).num_days() % 19 == 6 {
+            let (price, km) = (1440 + fuel.range(0, 110) + (d - start).num_days() / 5, fuel.range(470, 590));
+            let litres = km as f64 * fuel.range(58, 69) as f64 / 1000.0;
+            let _ = core.create_tx(&TxInput {
+                ty: "gasto".into(),
+                amount_cents: (litres * price as f64 / 10.0).round() as i64,
+                category_id: cat(&core, "Transporte", "gasto"),
+                note: "Gasolina".into(),
+                account: "Tarjeta".into(),
+                date: ds.clone(),
+                source: "demo".into(),
+                fuel_price: price,
+                fuel_km: km,
+                ..Default::default()
+            });
         }
         if rng.chance(8) {
             tx(&mut core, "gasto", rng.range(800, 3500), "Ocio", rng.pick(&ocio), "Tarjeta", &ds, "");

@@ -17,19 +17,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
         ui.label(RichText::new("Inversiones").font(theme::wide(22.0)));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if w::button_ex(ui, Some(ic::PLUS), "Nueva inversión", Kind::Primary, true, true).clicked() {
-                ws.modal = Modal::Investment(InvestmentForm {
-                    id: None,
-                    name: String::new(),
-                    provider: 0,
-                    symbol: String::new(),
-                    units: String::new(),
-                    cost: String::new(),
-                    manual: String::new(),
-                    query: String::new(),
-                    hits: vec![],
-                    searching: false,
-                    error: String::new(),
-                });
+                ws.modal = Modal::Investment(InvestmentForm { plan_from: ws.core.default_account(), ..InvestmentForm::empty() });
             }
             let label = if ws.prices_busy { "Actualizando…" } else { "Actualizar precios" };
             if w::button_ex(ui, Some(ic::ARROW_CLOCKWISE), label, Kind::Secondary, false, !ws.prices_busy).clicked() {
@@ -65,7 +53,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
         ui.add_space(16.0);
         w::hline(ui);
         if pf.items.is_empty() {
-            w::empty_state(ui, ic::CHART_LINE_UP, "Sin inversiones", "Añade un fondo, ETF o cripto: el precio se busca solo en Yahoo o CoinGecko.");
+            w::empty_state(ui, ic::CHART_LINE_UP, "Sin inversiones", "Añade un fondo, ETF o cripto: el precio se busca solo en Yahoo o CoinGecko. Puedes poner también lo que aportas cada mes.");
         }
         let mut closed_title = false;
         for inv in &pf.items {
@@ -94,7 +82,14 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                             _ => String::new(),
                         };
                         let src = if inv.provider == "manual" { "manual".to_string() } else { inv.symbol.clone() };
-                        let line = if closed { format!("{src} · sin participaciones") } else { format!("{src} · {} ud · {price}{when}", util::fmt_dec(inv.units, 4)) };
+                        let pending = if inv.pending_cents > 0 { format!("{} en curso · ", w::hide(util::eur(inv.pending_cents), privacy)) } else { String::new() };
+                        let line = if closed {
+                            format!("{src} · sin participaciones")
+                        } else if inv.units <= 0.0 {
+                            format!("{src} · {}{price}{when}", if pending.is_empty() { "sin compras todavía · " } else { &pending })
+                        } else {
+                            format!("{src} · {} ud · {pending}{price}{when}", util::fmt_dec(inv.units, 4))
+                        };
                         ui.add(egui::Label::new(RichText::new(line).font(theme::mono(11.0)).color(pal.muted)).truncate());
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -134,10 +129,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
                     units: util::fmt_dec(inv.units, 9),
                     cost: util::fmt_num(inv.cost_cents).replace('.', ""),
                     manual: inv.manual_price.map(|p| util::fmt_dec(p, 6)).unwrap_or_default(),
-                    query: String::new(),
-                    hits: vec![],
-                    searching: false,
-                    error: String::new(),
+                    ..InvestmentForm::empty()
                 });
             }
         }

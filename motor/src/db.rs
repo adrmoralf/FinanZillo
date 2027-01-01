@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS transactions (
   date         TEXT NOT NULL,
   source       TEXT NOT NULL DEFAULT 'web',
   created_at   TEXT NOT NULL DEFAULT (datetime('now')),
-  tags         TEXT NOT NULL DEFAULT ''
+  tags         TEXT NOT NULL DEFAULT '',
+  fuel_price   INTEGER NOT NULL DEFAULT 0,
+  fuel_km      INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(date);
 CREATE INDEX IF NOT EXISTS idx_tx_category ON transactions(category_id);
@@ -132,7 +134,10 @@ CREATE TABLE IF NOT EXISTS investment_ops (
   units         REAL NOT NULL CHECK (units <> 0 OR type = 'ajuste'),
   amount_cents  INTEGER NOT NULL CHECK (amount_cents >= 0 OR type = 'ajuste'),
   date          TEXT NOT NULL,
-  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  -- 1 = aportación automática sin cuadrar: en curso («ajuste» sin unidades) o
+  -- con las unidades estimadas («compra»).
+  auto          INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS investment_prices (
   investment_id INTEGER NOT NULL REFERENCES investments(id) ON DELETE CASCADE,
@@ -270,6 +275,8 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !columns(conn, "transactions").is_empty() {
         add_column(conn, "transactions", "account", "account TEXT NOT NULL DEFAULT ''")?;
         add_column(conn, "transactions", "tags", "tags TEXT NOT NULL DEFAULT ''")?;
+        add_column(conn, "transactions", "fuel_price", "fuel_price INTEGER NOT NULL DEFAULT 0")?;
+        add_column(conn, "transactions", "fuel_km", "fuel_km INTEGER NOT NULL DEFAULT 0")?;
     }
     if !columns(conn, "account_balances").is_empty() {
         add_column(conn, "account_balances", "apy", "apy REAL NOT NULL DEFAULT 0")?;
@@ -321,6 +328,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              )",
             "id, name, provider, symbol, units, cost_cents, manual_price, archived, created_at",
         )?;
+    }
+    if !columns(conn, "investment_ops").is_empty() {
+        add_column(conn, "investment_ops", "auto", "auto INTEGER NOT NULL DEFAULT 0")?;
     }
     if !columns(conn, "price_cache").is_empty() {
         add_column(conn, "price_cache", "source", "source TEXT NOT NULL DEFAULT ''")?;

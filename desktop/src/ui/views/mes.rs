@@ -190,6 +190,7 @@ fn center(ws: &mut Workspace, ui: &mut Ui) {
                     date: util::today_str(),
                     tags: t.tags.clone(),
                     source: "escritorio".into(),
+                    ..Default::default()
                 });
                 if let Some(id) = ws.report(r, None) {
                     ws.toast_undo(format!("Repetido hoy: {}", if t.note.is_empty() { &t.category_name } else { &t.note }), id);

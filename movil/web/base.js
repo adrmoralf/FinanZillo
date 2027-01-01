@@ -45,6 +45,10 @@ export const eurSigno = (c) => (c > 0 ? '+' : '') + eur(c);
 /** Para el campo de un formulario: sin puntos de miles. */
 export const editable = (c) => (c ? num(c).replace(/\./g, '').replace('−', '-') : '');
 export const dec = (v, max) => v.toFixed(max).replace(/\.?0+$/, max ? '' : '$&').replace('.', ',');
+/** Con un decimal siempre: «6,0». */
+export const dec1 = (v) => v.toFixed(1).replace('.', ',');
+/** Precio del litro, de milésimas a «1,459». */
+export const litro = (m) => (m / 1000).toFixed(3).replace('.', ',');
 export const oculta = (t) => (estado.privado ? '•••••' : t);
 export const pct = (a, b) => (b <= 0 ? 0 : Math.round((a / b) * 100));
 export const mayus = (t) => t.charAt(0).toUpperCase() + t.slice(1);

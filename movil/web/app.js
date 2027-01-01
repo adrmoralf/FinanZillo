@@ -8,7 +8,7 @@ import { ficha, nominas } from './nominas.js';
 import { nube, para, precios, preciosAlDia, pronto, sincroniza } from './nube.js';
 import * as sec from './secciones.js';
 
-const VISTAS = { mes: sec.mes, movimientos: sec.movimientos, cuentas: sec.cuentas, mas: sec.mas, presupuestos: sec.presupuestos, recurrentes: sec.recurrentes, nominas, renta: sec.renta, inversiones: sec.inversiones, objetivos: sec.objetivos, anio: sec.anio, informe: sec.informe, ajustes };
+const VISTAS = { mes: sec.mes, movimientos: sec.movimientos, cuentas: sec.cuentas, mas: sec.mas, presupuestos: sec.presupuestos, recurrentes: sec.recurrentes, nominas, renta: sec.renta, inversiones: sec.inversiones, objetivos: sec.objetivos, anio: sec.anio, gasolina: sec.gasolina, informe: sec.informe, ajustes };
 const PESTANAS = [['mes', 'calendar-blank', 'Mes'], ['movimientos', 'list-bullets', 'Movimientos'], null, ['cuentas', 'bank', 'Cuentas'], ['mas', 'squares-four', 'Más']];
 const raiz = document.getElementById('app');
 let zona; let barra; let toque = Date.now(); let fuera = 0;

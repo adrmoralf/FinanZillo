@@ -93,8 +93,16 @@ pub fn date_label(d: &str) -> String {
     }
 }
 
+/// «3 dic 26»
+pub fn date_short(d: &str) -> String {
+    match parse_date(d) {
+        Some(nd) => format!("{} {} {:02}", nd.day(), MESES_CORTOS[(nd.month() - 1) as usize], nd.year() % 100),
+        None => d.to_string(),
+    }
+}
+
 /// Agrupa miles con punto a partir de 5 cifras, como `Intl.NumberFormat('es-ES')`.
-fn group(int_part: u64) -> String {
+pub fn group(int_part: u64) -> String {
     let s = int_part.to_string();
     if s.len() < 5 {
         return s;
@@ -282,6 +290,11 @@ pub fn fmt_dec(v: f64, max: usize) -> String {
     let s = format!("{v:.max$}");
     let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { &s };
     s.replace('.', ",")
+}
+
+/// Con un decimal siempre: «6,0».
+pub fn fmt_dec1(v: f64) -> String {
+    format!("{v:.1}").replace('.', ",")
 }
 
 /// Minúsculas y sin tildes, para buscar «cafe» y encontrar «Café».

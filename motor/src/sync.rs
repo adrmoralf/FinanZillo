@@ -19,7 +19,8 @@ use crate::db;
 use crate::ledger::{Core, R};
 
 /// Sube cuando un cambio del esquema impide que una versión anterior lo lea.
-pub const SCHEMA_LEVEL: i64 = 1;
+/// 2: aportaciones en curso (una versión anterior las duplicaría al juntar).
+pub const SCHEMA_LEVEL: i64 = 2;
 const LEVEL_KEY: &str = "esquema";
 
 /// Ajustes propios de cada aparato: ni se suben ni los pisa el otro.
@@ -165,7 +166,9 @@ fn twin_key(table: &str, r: &Row, first: bool) -> Option<String> {
             _ => None,
         },
         "transfers" => k(&["amount_cents", "from_account", "to_account", "note", "date"]),
-        "investment_ops" => k(&["investment_id", "type", "amount_cents", "date"]),
+        // Una aportación en curso en uno puede estar ya comprada en el otro.
+        "investment_ops" if int(r.get("auto")) == Some(1) => Some(format!("compra\u{1f}{}", k(&["investment_id", "amount_cents", "date"])?)),
+        "investment_ops" => Some(format!("{}\u{1f}{}", text(r.get("type")), k(&["investment_id", "amount_cents", "date"])?)),
         "payslips" => k(&["employer", "kind", "period_from", "period_to", "net_cents"]),
         "payslip_lines" => k(&["payslip_id", "side", "pos", "concept", "amount_cents"]),
         "payslip_templates" => k(&["name", "rules"]),
@@ -353,8 +356,19 @@ fn merged_value(table: &str, col: &str, old: &Row, mine: &Row, theirs: &Row) -> 
         },
         // Último mes apuntado: el más avanzado, para no repetirlo.
         ("recurring", "last_applied") if text(theirs.get(col)) > text(mine.get(col)) => theirs.get(col).cloned().unwrap_or(Value::Null),
+        // Participaciones ya cuadradas allí con el bróker y aquí solo estimadas.
+        ("investment_ops", "units" | "type" | "auto") if contribution_rank(theirs) > contribution_rank(mine) => theirs.get(col).cloned().unwrap_or(Value::Null),
         ("price_cache", _) if text(theirs.get("fetched_at")) > text(mine.get("fetched_at")) => theirs.get(col).cloned().unwrap_or(Value::Null),
         _ => own,
+    }
+}
+
+/// Lo que se sabe de una aportación: en curso, estimada o cuadrada.
+fn contribution_rank(r: &Row) -> u8 {
+    match (text(r.get("type")).as_str(), int(r.get("auto"))) {
+        ("ajuste", Some(1)) => 0,
+        (_, Some(1)) => 1,
+        _ => 2,
     }
 }
 
@@ -370,6 +384,7 @@ fn prefer_mine(table: &str, mine: &Row, theirs: &Row, out: &Connection) -> bool 
             !as_planned(mine) && as_planned(theirs)
         }
         "price_cache" => text(mine.get("fetched_at")) > text(theirs.get("fetched_at")),
+        "investment_ops" => contribution_rank(mine) > contribution_rank(theirs),
         "app_settings" | "account_balances" | "account_rates" | "budget_history" => true,
         _ => false,
     }
@@ -666,10 +681,10 @@ mod tests {
             self.core.create_tx(&TxInput { ty: "gasto".into(), amount_cents: cents, note: note.into(), account: "Banco".into(), date: date.into(), ..Default::default() }).unwrap()
         }
 
-        /// Cada aparato apunta en momentos distintos.
+        /// Cada aparato apunta en momentos distintos (de un año que no es hoy).
         fn stamp(&self, when: &str) {
             for t in ["transactions", "transfers", "goals", "investments", "templates", "payslips"] {
-                self.core.conn.execute(&format!("UPDATE {t} SET created_at = ? WHERE created_at NOT LIKE '20__-01-0%'"), [when]).unwrap();
+                self.core.conn.execute(&format!("UPDATE {t} SET created_at = ? WHERE created_at NOT LIKE '2001-%'"), [when]).unwrap();
             }
         }
 
@@ -691,7 +706,7 @@ mod tests {
         pc.core.save_account("Banco", 100000, "2026-01-01", 0.0).unwrap();
         pc.spend(1000, "Pan", "2026-02-01");
         pc.spend(2000, "Luz", "2026-02-02");
-        pc.stamp("2026-01-01 10:00:00");
+        pc.stamp("2001-01-01 10:00:00");
         pc.sync(&mut cloud);
         phone.sync(&mut cloud);
         assert_eq!(pc.view(), phone.view());
@@ -699,8 +714,8 @@ mod tests {
     }
 
     fn settle(pc: &mut Device, phone: &mut Device, cloud: &mut Cloud) {
-        pc.stamp("2026-01-02 10:00:00");
-        phone.stamp("2026-01-03 10:00:00");
+        pc.stamp("2001-01-02 10:00:00");
+        phone.stamp("2001-01-03 10:00:00");
         pc.sync(cloud);
         phone.sync(cloud);
         pc.sync(cloud);
@@ -839,6 +854,39 @@ mod tests {
         settle(&mut pc, &mut phone, &mut cloud);
     }
 
+    /// Los dos apuntan la misma aportación; uno ya sabe a qué precio entró.
+    #[test]
+    fn aportacion_en_curso_en_los_dos() {
+        use crate::ledger::investments::{Plan, PriceResult};
+        for pc_knows in [true, false] {
+            let (mut pc, mut phone, mut cloud) = pair();
+            let plan = Plan { amount_cents: 15000, day: 1, from_account: "Banco".into() };
+            let id = pc.core.create_investment_with_plan("Fondo", "yahoo", "0P0000TEST.F", 0.0, 0, None, &plan).unwrap();
+            let op = pc.core.replay_ops(id).unwrap().ops[0].id;
+            pc.core.delete_op(op).unwrap();
+            pc.core.conn.execute("DELETE FROM transactions WHERE source = 'recurrente'", []).unwrap();
+            settle(&mut pc, &mut phone, &mut cloud);
+            // Empieza el mes: cada uno apunta la suya sin hablar con el otro.
+            for d in [&mut pc, &mut phone] {
+                d.core.conn.execute("UPDATE recurring SET last_applied = NULL, start_month = ?", [crate::util::current_month()]).unwrap();
+                assert!(d.core.apply_pending() >= 1);
+            }
+            let m = crate::util::current_month();
+            let nav = PriceResult { key: "yahoo:0p0000test.f".into(), price: Ok((12.0, "valor".into())), history: vec![(format!("{m}-01"), 10.0), (format!("{m}-02"), 12.0)] };
+            if pc_knows { &mut pc } else { &mut phone }.core.store_prices(&[nav]);
+            settle(&mut pc, &mut phone, &mut cloud);
+            for d in [&pc, &phone] {
+                let i = &d.core.portfolio().items[0];
+                assert_eq!((i.units, i.cost_cents, i.pending_cents), (12.5, 15000, 0), "pc_knows {pc_knows}");
+                assert_eq!(d.core.replay_ops(i.id).unwrap().ops.len(), 1);
+            }
+            // Uno cuadra con el bróker mientras el otro solo lo tiene estimado.
+            phone.core.set_units(id, 12.48).unwrap();
+            settle(&mut pc, &mut phone, &mut cloud);
+            assert_eq!(pc.core.portfolio().items[0].units, 12.48);
+        }
+    }
+
     /// Los dos ya tenían datos al enlazarse: se unen sin repetir lo igual.
     #[test]
     fn primer_enlace_con_datos_en_los_dos() {
@@ -862,7 +910,7 @@ mod tests {
     fn respuesta_perdida() {
         let (mut pc, mut phone, mut cloud) = pair();
         let id = phone.spend(900, "Cena", "2026-06-01");
-        phone.stamp("2026-01-03 09:00:00");
+        phone.stamp("2001-01-03 09:00:00");
         cloud.data = Some(phone.core.outgoing().unwrap());
         cloud.version += 1;
         let t = phone.core.transaction(id).unwrap();
@@ -870,6 +918,25 @@ mod tests {
         settle(&mut pc, &mut phone, &mut cloud);
         assert_eq!(pc.view().iter().filter(|v| v.contains("Cena")).collect::<Vec<_>>().len(), 1);
         assert!(pc.view().iter().any(|v| v.contains("Cena 950")));
+    }
+
+    /// Los km se completan en el iPhone mientras en el PC se corrige el importe.
+    #[test]
+    fn repostaje_a_medias_en_los_dos() {
+        let (mut pc, mut phone, mut cloud) = pair();
+        phone.spend(6000, "Gasolina", "2026-06-01");
+        settle(&mut pc, &mut phone, &mut cloud);
+        let edit = |d: &mut Device, cents: i64, price: i64, km: i64| {
+            let t = d.core.transactions(&TxFilter { q: Some("Gasolina".into()), limit: 1, ..Default::default() }).items[0].clone();
+            d.core.update_tx(t.id, &TxInput { ty: t.ty, amount_cents: cents, category_id: t.category_id, note: t.note, account: t.account, date: t.date, tags: t.tags, fuel_price: price, fuel_km: km, ..Default::default() }).unwrap();
+        };
+        edit(&mut phone, 6000, 1500, 480);
+        edit(&mut pc, 6100, 0, 0);
+        settle(&mut pc, &mut phone, &mut cloud);
+        for d in [&pc, &phone] {
+            let f = d.core.fuel_stats().fills;
+            assert_eq!(f.iter().map(|f| (f.tx.amount_cents, f.tx.fuel_price, f.tx.fuel_km)).collect::<Vec<_>>(), [(6100, 1500, 480)]);
+        }
     }
 
     /// Se restaura en el PC una copia de antes de sincronizar: lo que llegó

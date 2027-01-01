@@ -4,6 +4,7 @@ use finanzillo_motor::cifrado::{Sealer, wipe};
 use finanzillo_motor::ledger::accounts::{daily_rate, nominal_rate};
 use finanzillo_motor::ledger::analysis::Summary;
 use finanzillo_motor::ledger::csv::{self, CsvItem, Mapping};
+use finanzillo_motor::ledger::fuel;
 use finanzillo_motor::ledger::investments;
 use finanzillo_motor::ledger::payroll::{self, PayslipEntry};
 use finanzillo_motor::ledger::recurring::Recurring;
@@ -201,7 +202,7 @@ impl App {
             "sugerir" => {
                 let (note, ty) = (a.text("nota"), a.text("tipo"));
                 let guess = c.guess_from_note(&note, &ty);
-                json!({ "conocido": guess.is_some(), "categoria": guess.as_ref().and_then(|g| g.0), "cuenta": guess.map(|g| g.1), "notas": c.note_suggestions(&note, &ty, 4) })
+                json!({ "conocido": guess.is_some(), "categoria": guess.as_ref().and_then(|g| g.0), "cuenta": guess.map(|g| g.1), "notas": c.note_suggestions(&note, &ty, 4), "gasolina": ty == "gasto" && c.looks_like_fuel(&note) })
             }
             "cuentas" => json!({ "cuentas": c.accounts(), "patrimonio": c.networth(), "inversiones": c.portfolio().value_cents, "predeterminada": c.default_account() }),
             "cuenta" => {
@@ -237,7 +238,18 @@ impl App {
                 })
             }
             "recurrentes" => json!({ "lista": c.recurring_list(), "sugerencias": c.recurring_suggestions() }),
+            "plan_pista" => json!(Core::plan_hint(a.text("dia").parse().unwrap_or(0))),
             "recurrente_pista" => json!(c.recurring_hint(a.id(), &self.recurring(a, true)?)),
+            "gasolina" => json!(c.fuel_stats()),
+            // Lo que se va calculando al escribir un repostaje.
+            "repostaje" => {
+                let cents = a.amount("importe", "El importe").ok().flatten().unwrap_or(0);
+                let (l100, c100) = c.fuel_average(a.id());
+                match fuel::parse(&a.text("litro"), &a.text("km")) {
+                    Ok((price, km)) => json!({ "e": fuel::estimate(cents, price, km), "media": { "l100": l100, "c100": c100 } }),
+                    Err(e) => json!({ "error": e }),
+                }
+            }
             "objetivos" => json!(c.goals()),
             "nominas" => {
                 let list = c.payslips();
@@ -369,6 +381,7 @@ impl App {
                 let mut i: TxInput = a.get("m")?;
                 i.amount_cents = a.positive("importe")?;
                 i.date = csv::parse_date(&i.date).ok_or("La fecha no es válida")?;
+                (i.fuel_price, i.fuel_km) = fuel::parse(&a.text("litro"), &a.text("km"))?;
                 let id = match a.id() {
                     Some(id) => c.update_tx(id, &i).map(|_| id)?,
                     None => {
@@ -383,7 +396,7 @@ impl App {
             }
             "repetir_movimiento" => {
                 let t = c.transaction(a.need_id()?).ok_or("Movimiento no encontrado")?;
-                let i = TxInput { ty: t.ty, amount_cents: t.amount_cents, category_id: t.category_id, note: t.note, account: t.account, date: util::today_str(), tags: t.tags, source: "iphone".into() };
+                let i = TxInput { ty: t.ty, amount_cents: t.amount_cents, category_id: t.category_id, note: t.note, account: t.account, date: util::today_str(), tags: t.tags, source: "iphone".into(), ..Default::default() };
                 json!({ "id": c.create_tx(&i)? })
             }
             "borrar_movimiento" => unit(c.delete_tx(a.need_id()?))?,
@@ -453,7 +466,16 @@ impl App {
                 let provider = a.text("proveedor");
                 let price = a.text("precio");
                 let manual = if provider == "manual" { util::parse_price(&price).or_else(|| util::eval_amount_cents(&price).map(|v| v as f64 / 100.0)) } else { None };
-                json!({ "id": c.save_investment(a.id(), &a.text("nombre"), &provider, &a.text("simbolo"), units, cost, manual)? })
+                let (name, symbol) = (a.text("nombre"), a.text("simbolo"));
+                let plan = if a.id().is_none() { a.amount("plan", "El importe de la aportación")? } else { None };
+                match plan {
+                    Some(v) if v <= 0 => return Err("La aportación mensual no es válida".into()),
+                    Some(v) => {
+                        let plan = investments::Plan { amount_cents: v, day: a.text("plan_dia").parse().unwrap_or(0), from_account: a.text("plan_cuenta") };
+                        json!({ "id": c.create_investment_with_plan(&name, &provider, &symbol, units, cost, manual, &plan)? })
+                    }
+                    None => json!({ "id": c.save_investment(a.id(), &name, &provider, &symbol, units, cost, manual)? }),
+                }
             }
             "borrar_inversion" => unit(c.delete_investment(a.need_id()?))?,
             "guardar_operacion" => {
@@ -601,6 +623,13 @@ mod tests {
         assert!(App::open(&file, PASS).is_ok());
         // Las consultas no obligan a guardar.
         assert!(ask(&mut b, "mes", json!({ "mes": "2026-12" })).get("cambio").is_none());
+        // Un repostaje: se calcula al escribirlo, se guarda y sale en su sección.
+        let live = ask(&mut b, "repostaje", json!({ "importe": "60", "litro": "1,5", "km": "500" }));
+        assert_eq!((live["e"]["l100"].as_f64(), live["e"]["c100"].as_i64()), (Some(8.0), Some(1200)));
+        assert!(ask(&mut b, "repostaje", json!({ "importe": "", "litro": "15", "km": "" }))["error"].is_string());
+        ask(&mut b, "guardar_movimiento", json!({ "importe": "60", "litro": "1,5", "km": "500", "m": { "ty": "gasto", "note": "Gasolina", "date": "2026-12-02" } }));
+        assert_eq!(ask(&mut b, "gasolina", json!({}))["fills"][0]["tx"]["fuel_km"], 500);
+        assert_eq!(ask(&mut b, "sugerir", json!({ "nota": "Gasolina", "tipo": "gasto" }))["gasolina"], true);
         for bad in ["0", "", "abc"] {
             assert!(b.call("guardar_movimiento", &json!({ "importe": bad, "m": { "ty": "gasto", "date": "2026-12-01" } }).to_string()).is_err());
         }
@@ -626,6 +655,7 @@ mod tests {
             ("recurrentes", json!({})),
             ("recurrente_pista", json!({ "r": { "kind": "movimiento", "ty": "gasto", "day_of_month": 3 }, "importe": "" })),
             ("objetivos", json!({})),
+            ("gasolina", json!({})),
             ("renta", json!({})),
             ("anio", json!({ "anio": 2026 })),
             ("informe", json!({ "mes": month })),

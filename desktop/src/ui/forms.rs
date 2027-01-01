@@ -8,7 +8,7 @@ use super::widgets::{self as w, Kind};
 use super::workspace::Workspace;
 use crate::ledger::accounts::{self, Account};
 use crate::ledger::recurring::Recurring;
-use crate::ledger::{Core, Transfer, Tx, TxInput, csv};
+use crate::ledger::{Core, Transfer, Tx, TxInput, csv, fuel};
 use crate::util;
 
 pub struct TxForm {
@@ -30,6 +30,12 @@ pub struct TxForm {
     pub focus: bool,
     /// La categoría la propuso el concepto (se puede seguir cambiando sola).
     pub cat_guessed: bool,
+    /// Repostaje: pedir el precio del litro y los km.
+    pub fuel: bool,
+    /// Lo marcó o quitó la persona: el concepto ya no lo cambia.
+    pub fuel_touched: bool,
+    pub litre: String,
+    pub km: String,
 }
 
 pub struct AccountForm {
@@ -87,7 +93,32 @@ pub struct InvestmentForm {
     pub query: String,
     pub hits: Vec<crate::ledger::investments::SymbolHit>,
     pub searching: bool,
+    /// Aportación mensual (solo al crearla).
+    pub plan_amount: String,
+    pub plan_day: String,
+    pub plan_from: String,
     pub error: String,
+}
+
+impl InvestmentForm {
+    pub fn empty() -> Self {
+        InvestmentForm {
+            id: None,
+            name: String::new(),
+            provider: 0,
+            symbol: String::new(),
+            units: String::new(),
+            cost: String::new(),
+            manual: String::new(),
+            query: String::new(),
+            hits: vec![],
+            searching: false,
+            plan_amount: String::new(),
+            plan_day: "1".into(),
+            plan_from: String::new(),
+            error: String::new(),
+        }
+    }
 }
 
 pub struct OpsForm {
@@ -205,6 +236,10 @@ impl Modal {
             error: String::new(),
             focus: true,
             cat_guessed: false,
+            fuel: false,
+            fuel_touched: false,
+            litre: String::new(),
+            km: String::new(),
         })
     }
     pub fn new_transfer() -> Modal {
@@ -225,10 +260,32 @@ impl Modal {
             error: String::new(),
             focus: true,
             cat_guessed: false,
+            fuel: false,
+            fuel_touched: false,
+            litre: String::new(),
+            km: String::new(),
         })
     }
+    /// Gasto nuevo con los datos del repostaje a la vista.
+    pub fn new_fuel(core: &Core) -> Modal {
+        let mut m = Modal::new_tx(core);
+        if let Modal::Tx(f) = &mut m {
+            f.fuel = true;
+            f.note = "Gasolina".into();
+            if let Some(last) = core.fuel_stats().fills.first() {
+                (f.note, f.cat, f.account) = (last.tx.note.clone(), last.tx.category_id, last.tx.account.clone());
+            } else if let Some((cat, acc)) = core.guess_from_note(&f.note, "gasto") {
+                (f.cat, f.account) = (cat, acc);
+            }
+        }
+        m
+    }
     pub fn edit_tx(t: &Tx) -> Modal {
+        let some = |v: i64, s: String| if v > 0 { s } else { String::new() };
         Modal::Tx(TxForm {
+            fuel: t.ty == "gasto" && (t.fuel_price > 0 || t.fuel_km > 0 || fuel::fuel_words(&t.note)),
+            litre: some(t.fuel_price, fuel::price_str(t.fuel_price)),
+            km: some(t.fuel_km, t.fuel_km.to_string()),
             id: Some(t.id),
             kind: if t.ty == "ingreso" { 1 } else { 0 },
             amount: amount_str(t.amount_cents),
@@ -245,6 +302,7 @@ impl Modal {
             error: String::new(),
             focus: true,
             cat_guessed: false,
+            fuel_touched: false,
         })
     }
     pub fn edit_transfer(t: &Transfer) -> Modal {
@@ -265,6 +323,10 @@ impl Modal {
             error: String::new(),
             focus: true,
             cat_guessed: false,
+            fuel: false,
+            fuel_touched: false,
+            litre: String::new(),
+            km: String::new(),
         })
     }
     pub fn confirm_delete_tx(t: &Tx, privacy: bool) -> Modal {
@@ -412,6 +474,61 @@ fn form_label(ui: &mut Ui, icon: &str, label: &str) {
     ui.add_space(2.0);
 }
 
+/// Datos opcionales de un repostaje y lo que sale de ellos, según se escriben.
+fn fuel_section(ws: &Workspace, ui: &mut Ui, f: &mut TxForm, full: f32) {
+    let pal = p();
+    ui.add_space(10.0);
+    if ui.checkbox(&mut f.fuel, "Es un repostaje: calcular cuánto gasta el coche").changed() {
+        f.fuel_touched = true;
+    }
+    if !f.fuel {
+        return;
+    }
+    ui.columns(2, |c| {
+        form_label(&mut c[0], ic::GAS_PUMP, "Precio del litro (€)");
+        let w0 = c[0].available_width();
+        w::mono_field(&mut c[0], &mut f.litre, "1,459", w0);
+        form_label(&mut c[1], ic::ROAD_HORIZON, "Km desde el anterior");
+        let w1 = c[1].available_width();
+        w::mono_field(&mut c[1], &mut f.km, "520", w1);
+    });
+    ui.add_space(6.0);
+    let small = |t: String| RichText::new(t).font(theme::ui_font(12.5)).color(pal.muted);
+    let (price, km) = match fuel::parse(&f.litre, &f.km) {
+        Ok(v) => v,
+        Err(e) => {
+            ui.label(small(e).color(pal.warning));
+            return;
+        }
+    };
+    let e = fuel::estimate(util::eval_amount_cents(&f.amount).unwrap_or(0), price, km);
+    if e == fuel::Estimate::default() {
+        ui.label(small("Llena el depósito y apunta los km hechos desde la última vez. Si te hacen descuento, pon el precio ya rebajado.".into()));
+        return;
+    }
+    egui::Frame::new().fill(pal.surface2).corner_radius(w::R2).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+        ui.set_width(full - 28.0);
+        let (l100, c100) = ws.core.fuel_average(f.id);
+        let parts = [
+            ("A los 100 km", e.c100.map(util::eur), c100.map(|c| format!("media {}", util::eur(c)))),
+            ("Consumo a los 100", e.l100.map(super::views::gasolina::litres), l100.map(|v| format!("media {}", super::views::gasolina::litres(v)))),
+            ("Has echado", e.litres.map(super::views::gasolina::litres), None),
+        ];
+        ui.columns(3, |c| {
+            for (ui, (label, value, avg)) in c.iter_mut().zip(parts) {
+                ui.label(w::caps(label));
+                ui.label(RichText::new(value.clone().unwrap_or_else(|| "—".into())).font(theme::mono_bold(17.0)).color(pal.ink));
+                if let Some(a) = avg.filter(|_| value.is_some()) {
+                    ui.label(small(a));
+                }
+            }
+        });
+        if e.odd {
+            ui.label(small("Ese consumo no cuadra con un coche: revisa el precio y los km, o si llenaste el depósito.".into()).color(pal.warning));
+        }
+    });
+}
+
 fn account_picker_w(ui: &mut Ui, id: &str, current: &mut String, accounts: &[String], allow_new: bool, new_name: &mut String, width: f32) {
     let mut opts: Vec<(String, String)> = accounts.iter().map(|a| (a.clone(), a.clone())).collect();
     if !current.is_empty() && !accounts.contains(current) {
@@ -508,7 +625,12 @@ pub fn show(ws: &mut Workspace, ctx: &egui::Context) {
         .frame(egui::Frame::new().fill(pal.surface).stroke(egui::Stroke::new(1.0, pal.line_strong)).corner_radius(w::R2).inner_margin(egui::Margin::same(22)))
         .show(ctx, |ui| {
             ui.set_width(width);
-            keep = body(ws, ui, &mut modal);
+            // En ventanas bajas se desplaza: los botones siempre se alcanzan.
+            let room = ui.ctx().content_rect().height() - 2.0 * 22.0 - 24.0;
+            egui::ScrollArea::vertical().id_salt("modal_scroll").max_height(room).min_scrolled_height(room).show(ui, |ui| {
+                ui.set_width(width);
+                keep = body(ws, ui, &mut modal);
+            });
         });
     let _ = resp;
     if esc {
@@ -619,96 +741,110 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 ui.add_space(4.0);
                 ui.label(RichText::new(hint).font(theme::mono(11.0)).color(if calc.is_some() { pal.ink2 } else { pal.muted }));
             });
-            ui.add_space(8.0);
-            let ty = if f.kind == 1 { "ingreso" } else { "gasto" };
-            form_label(ui, ic::TEXT_ALIGN_LEFT, if f.kind == 2 { "Nota (opcional)" } else { "Concepto" });
-            let note = w::text_field(ui, &mut f.note, if f.kind == 2 { "Ahorro mensual…" } else { "Supermercado, nómina…" }, full);
-            if f.kind != 2 {
-                if note.changed() && f.id.is_none() {
-                    // Un concepto ya usado propone su categoría y su cuenta.
-                    if let Some((cat, acc)) = ws.core.guess_from_note(&f.note, ty) {
-                        if f.cat.is_none() || f.cat_guessed {
-                            f.cat = cat;
-                            f.cat_guessed = true;
-                        }
-                        if !acc.is_empty() {
-                            f.account = acc;
+            // Los campos se desplazan; el importe y «Guardar» quedan siempre a la vista.
+            let used = ui.min_rect().height() + if f.error.is_empty() { 96.0 } else { 122.0 };
+            let room = (ui.ctx().content_rect().height() - 2.0 * 22.0 - 24.0 - used).max(140.0);
+            egui::ScrollArea::vertical().id_salt("tx_campos").max_height(room).min_scrolled_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                let full = ui.available_width() - 12.0;
+                ui.set_width(full);
+                ui.add_space(8.0);
+                let ty = if f.kind == 1 { "ingreso" } else { "gasto" };
+                form_label(ui, ic::TEXT_ALIGN_LEFT, if f.kind == 2 { "Nota (opcional)" } else { "Concepto" });
+                let note = w::text_field(ui, &mut f.note, if f.kind == 2 { "Ahorro mensual…" } else { "Supermercado, nómina…" }, full);
+                if f.kind != 2 {
+                    if note.changed() && !f.fuel_touched && f.litre.is_empty() && f.km.is_empty() {
+                        f.fuel = ws.core.looks_like_fuel(&f.note);
+                    }
+                    if note.changed() && f.id.is_none() {
+                        // Un concepto ya usado propone su categoría y su cuenta.
+                        if let Some((cat, acc)) = ws.core.guess_from_note(&f.note, ty) {
+                            if f.cat.is_none() || f.cat_guessed {
+                                f.cat = cat;
+                                f.cat_guessed = true;
+                            }
+                            if !acc.is_empty() {
+                                f.account = acc;
+                            }
                         }
                     }
-                }
-                let sugg = ws.core.note_suggestions(&f.note, ty, 4);
-                if !f.note.trim().is_empty() && !sugg.is_empty() && !(sugg.len() == 1 && sugg[0].eq_ignore_ascii_case(f.note.trim())) {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("¿Quisiste decir?").font(theme::ui_font(12.0)).color(pal.muted));
-                        for sgt in sugg {
-                            if w::button(ui, None, &sgt, Kind::Ghost).clicked() {
-                                if let Some((cat, acc)) = ws.core.guess_from_note(&sgt, ty) {
-                                    f.cat = cat;
-                                    f.cat_guessed = true;
-                                    if !acc.is_empty() {
-                                        f.account = acc;
+                    let sugg = ws.core.note_suggestions(&f.note, ty, 4);
+                    if !f.note.trim().is_empty() && !sugg.is_empty() && !(sugg.len() == 1 && sugg[0].eq_ignore_ascii_case(f.note.trim())) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("¿Quisiste decir?").font(theme::ui_font(12.0)).color(pal.muted));
+                            for sgt in sugg {
+                                if w::button(ui, None, &sgt, Kind::Ghost).clicked() {
+                                    if let Some((cat, acc)) = ws.core.guess_from_note(&sgt, ty) {
+                                        f.cat = cat;
+                                        f.cat_guessed = true;
+                                        if !acc.is_empty() {
+                                            f.account = acc;
+                                        }
                                     }
+                                    f.fuel |= !f.fuel_touched && ws.core.looks_like_fuel(&sgt);
+                                    f.note = sgt;
                                 }
-                                f.note = sgt;
+                            }
+                        });
+                    }
+                }
+                if f.kind == 0 {
+                    fuel_section(ws, ui, f, full);
+                }
+                if f.kind == 2 {
+                    ui.columns(2, |c| {
+                        form_label(&mut c[0], ic::ARROW_UP_RIGHT, "De la cuenta");
+                        let mut dummy = String::new();
+                        let w0 = c[0].available_width();
+                        account_picker_w(&mut c[0], "tf_from", &mut f.from, &accounts, false, &mut dummy, w0);
+                        form_label(&mut c[1], ic::ARROW_DOWN_RIGHT, "A la cuenta");
+                        let w1 = c[1].available_width();
+                        account_picker_w(&mut c[1], "tf_to", &mut f.to, &accounts, true, &mut f.new_account, w1);
+                    });
+                } else {
+                    form_label(ui, ic::TAG_SIMPLE, "Categoría");
+                    let opts = category_options(ws, ty, &mut f.cat);
+                    let before = f.cat;
+                    w::search_select(ui, "tx_cat", &mut f.cat, &opts, full, "Escribe para buscar o elige abajo…");
+                    ui.add_space(6.0);
+                    let cats = ws.cache.categories.clone();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for (id, name) in &opts {
+                            let color = match id {
+                                Some(id) => cats.iter().find(|c| c.id == *id).map(|c| theme::cat_color_for(c.id, &c.color)).unwrap_or(pal.muted),
+                                None => pal.muted,
+                            };
+                            if cat_chip(ui, name, color, f.cat == *id).clicked() {
+                                f.cat = *id;
                             }
                         }
                     });
+                    if f.cat != before {
+                        f.cat_guessed = false;
+                    }
+                    ui.add_space(2.0);
                 }
-            }
-            if f.kind == 2 {
                 ui.columns(2, |c| {
-                    form_label(&mut c[0], ic::ARROW_UP_RIGHT, "De la cuenta");
-                    let mut dummy = String::new();
-                    let w0 = c[0].available_width();
-                    account_picker_w(&mut c[0], "tf_from", &mut f.from, &accounts, false, &mut dummy, w0);
-                    form_label(&mut c[1], ic::ARROW_DOWN_RIGHT, "A la cuenta");
-                    let w1 = c[1].available_width();
-                    account_picker_w(&mut c[1], "tf_to", &mut f.to, &accounts, true, &mut f.new_account, w1);
-                });
-            } else {
-                form_label(ui, ic::TAG_SIMPLE, "Categoría");
-                let opts = category_options(ws, ty, &mut f.cat);
-                let before = f.cat;
-                w::search_select(ui, "tx_cat", &mut f.cat, &opts, full, "Escribe para buscar o elige abajo…");
-                ui.add_space(6.0);
-                let cats = ws.cache.categories.clone();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    for (id, name) in &opts {
-                        let color = match id {
-                            Some(id) => cats.iter().find(|c| c.id == *id).map(|c| theme::cat_color_for(c.id, &c.color)).unwrap_or(pal.muted),
-                            None => pal.muted,
-                        };
-                        if cat_chip(ui, name, color, f.cat == *id).clicked() {
-                            f.cat = *id;
-                        }
+                    if f.kind != 2 {
+                        form_label(&mut c[0], ic::BANK, "Cuenta");
+                        let w0 = c[0].available_width();
+                        account_picker_w(&mut c[0], "tx_acc", &mut f.account, &accounts, true, &mut f.new_account, w0);
+                        form_label(&mut c[1], ic::CALENDAR_BLANK, "Fecha");
+                        date_field(&mut c[1], &mut f.date);
+                    } else {
+                        form_label(&mut c[0], ic::CALENDAR_BLANK, "Fecha");
+                        date_field(&mut c[0], &mut f.date);
                     }
                 });
-                if f.cat != before {
-                    f.cat_guessed = false;
-                }
-                ui.add_space(2.0);
-            }
-            ui.columns(2, |c| {
                 if f.kind != 2 {
-                    form_label(&mut c[0], ic::BANK, "Cuenta");
-                    let w0 = c[0].available_width();
-                    account_picker_w(&mut c[0], "tx_acc", &mut f.account, &accounts, true, &mut f.new_account, w0);
-                    form_label(&mut c[1], ic::CALENDAR_BLANK, "Fecha");
-                    date_field(&mut c[1], &mut f.date);
-                } else {
-                    form_label(&mut c[0], ic::CALENDAR_BLANK, "Fecha");
-                    date_field(&mut c[0], &mut f.date);
+                    form_label(ui, ic::HASH, "Etiquetas (opcional, separadas por comas)");
+                    w::text_field(ui, &mut f.tags, "vacaciones, reembolsable", full);
+                }
+                if f.kind != 2 && f.id.is_none() {
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut f.as_template, "Guardar también como gasto rápido");
                 }
             });
-            if f.kind != 2 {
-                form_label(ui, ic::HASH, "Etiquetas (opcional, separadas por comas)");
-                w::text_field(ui, &mut f.tags, "vacaciones, reembolsable", full);
-            }
-            if f.kind != 2 && f.id.is_none() {
-                ui.add_space(8.0);
-                ui.checkbox(&mut f.as_template, "Guardar también como gasto rápido");
-            }
             ui.add_space(6.0);
             w::hline(ui);
             let del_label = if f.id.is_some() || editing_transfer { Some("Borrar") } else { None };
@@ -751,6 +887,14 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                         Err(e) => f.error = e,
                     }
                 } else {
+                    let on = f.kind == 0 && f.fuel;
+                    let (fuel_price, fuel_km) = match fuel::parse(if on { &f.litre } else { "" }, if on { &f.km } else { "" }) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            f.error = e;
+                            return true;
+                        }
+                    };
                     let input = TxInput {
                         ty: if f.kind == 1 { "ingreso".into() } else { "gasto".into() },
                         amount_cents: cents,
@@ -760,6 +904,8 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                         date,
                         tags: f.tags.clone(),
                         source: "escritorio".into(),
+                        fuel_price,
+                        fuel_km,
                     };
                     let r = match f.id {
                         Some(id) => ws.core.update_tx(id, &input).map(|_| id),
@@ -1107,9 +1253,9 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 f.hits.clear();
             }
             if f.provider < 2 {
-                field(ui, "Buscar por nombre o ticker");
+                field(ui, if f.provider == 0 { "Buscar por nombre, ticker o ISIN" } else { "Buscar por nombre" });
                 ui.horizontal(|ui| {
-                    let r = w::text_field(ui, &mut f.query, "ishares acwi, bitcoin…", 300.0);
+                    let r = w::text_field(ui, &mut f.query, if f.provider == 0 { "ishares acwi, IE00…" } else { "bitcoin…" }, 300.0);
                     let go = w::button(ui, Some(ic::MAGNIFYING_GLASS), "Buscar", Kind::Secondary).clicked()
                         || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
                     if go && f.query.trim().len() >= 2 && !f.searching {
@@ -1146,10 +1292,11 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                         });
                     });
                     if resp.clicked() {
-                        f.symbol = h.symbol.clone();
-                        if f.name.trim().is_empty() {
+                        // El nombre del resultado elegido antes no se queda.
+                        if f.name.trim().is_empty() || f.hits.iter().any(|x| x.name == f.name) {
                             f.name = h.name.clone();
                         }
+                        f.symbol = h.symbol.clone();
                     }
                 }
                 field(ui, "Símbolo");
@@ -1173,6 +1320,28 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                     });
                 }
             });
+            if f.id.is_none() {
+                ui.add_space(8.0);
+                w::hline(ui);
+                field(ui, "Aportación automática al mes (opcional)");
+                ui.horizontal(|ui| {
+                    w::mono_field(ui, &mut f.plan_amount, "0,00 €", 120.0);
+                    ui.label(RichText::new("el día").color(pal.ink2));
+                    w::mono_field(ui, &mut f.plan_day, "1", 50.0);
+                });
+                if !f.plan_amount.trim().is_empty() {
+                    field(ui, "Cuenta que paga (opcional: apunta el gasto en «Inversiones»)");
+                    let mut dummy = String::new();
+                    account_picker(ui, "inv_pay", &mut f.plan_from, &accounts, false, &mut dummy);
+                    if let Some(hint) = f.plan_day.trim().parse().ok().and_then(crate::ledger::Core::plan_hint) {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(format!("{hint} Si aún no tienes ninguna, deja las unidades vacías.")).font(theme::ui_font(12.5)).color(pal.ink2));
+                    }
+                    if crate::ledger::investments::is_fund("yahoo", &f.symbol) && f.provider == 0 {
+                        ui.label(RichText::new("Las participaciones se calculan solas cuando se publica el valor del fondo, unos días después.").font(theme::ui_font(12.0)).color(pal.muted));
+                    }
+                }
+            }
             if f.id.is_some() {
                 ui.label(
                     RichText::new("Si ya hay compras o ventas, cambiar unidades o coste apunta un ajuste con la diferencia: el historial se conserva.").font(theme::ui_font(12.0)).color(pal.muted),
@@ -1197,7 +1366,7 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                 return false;
             }
             if save {
-                let units = util::parse_units(&f.units).unwrap_or(-1.0);
+                let units = if f.units.trim().is_empty() { 0.0 } else { util::parse_units(&f.units).unwrap_or(-1.0) };
                 let cost = if f.cost.trim().is_empty() { Some(0) } else { util::eval_amount_cents(&f.cost) };
                 // El precio puede llevar más de dos decimales («1,2345»).
                 let manual = if f.provider == 2 { util::parse_price(&f.manual).or_else(|| util::eval_amount_cents(&f.manual).map(|c| c as f64 / 100.0)) } else { None };
@@ -1206,9 +1375,24 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                     return true;
                 };
                 let prov = ["yahoo", "coingecko", "manual"][f.provider];
-                match ws.core.save_investment(f.id, &f.name, prov, &f.symbol, units, cost, manual) {
+                let planned = f.id.is_none() && !f.plan_amount.trim().is_empty();
+                let saved = if planned {
+                    let plan = crate::ledger::investments::Plan {
+                        amount_cents: util::eval_amount_cents(&f.plan_amount).unwrap_or(0),
+                        day: f.plan_day.trim().parse().unwrap_or(0),
+                        from_account: f.plan_from.clone(),
+                    };
+                    if plan.amount_cents <= 0 {
+                        f.error = "La aportación mensual no es válida".into();
+                        return true;
+                    }
+                    ws.core.create_investment_with_plan(&f.name, prov, &f.symbol, units, cost, manual, &plan)
+                } else {
+                    ws.core.save_investment(f.id, &f.name, prov, &f.symbol, units, cost, manual)
+                };
+                match saved {
                     Ok(_) => {
-                        ws.toast("Inversión guardada", false);
+                        ws.toast(if planned { "Inversión guardada, con su aportación en Recurrentes" } else { "Inversión guardada" }, false);
                         ws.refresh_prices(true);
                         return false;
                     }
@@ -1231,8 +1415,10 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                             "ajuste" => pal.muted,
                             _ => pal.positive,
                         };
-                        ui.label(RichText::new(util::cap(&op.ty)).color(col));
-                        if op.ty == "ajuste" {
+                        ui.label(RichText::new(if op.pending() { "Aportación en curso".into() } else { util::cap(&op.ty) }).color(col));
+                        if op.pending() {
+                            ui.label(RichText::new(w::hide(util::eur(op.amount_cents), ws.privacy)).font(theme::mono(12.5)));
+                        } else if op.ty == "ajuste" {
                             if op.units != 0.0 {
                                 ui.label(RichText::new(format!("{}{} ud", if op.units > 0.0 { "+" } else { "" }, util::fmt_dec(op.units, 6))).font(theme::mono(12.5)));
                             }
@@ -1240,8 +1426,11 @@ fn body(ws: &mut Workspace, ui: &mut Ui, modal: &mut Modal) -> bool {
                                 ui.label(RichText::new(w::hide(format!("invertido {}", util::eur_signed(op.amount_cents)), ws.privacy)).font(theme::mono(12.5)));
                             }
                         } else {
-                            ui.label(RichText::new(format!("{} ud", util::fmt_dec(op.units, 6))).font(theme::mono(12.5)));
+                            ui.label(RichText::new(format!("{}{} ud", if op.auto { "≈ " } else { "" }, util::fmt_dec(op.units, if op.auto { 4 } else { 6 }))).font(theme::mono(12.5)));
                             ui.label(RichText::new(w::hide(util::eur(op.amount_cents), ws.privacy)).font(theme::mono(12.5)));
+                            if op.auto {
+                                ui.label(RichText::new("estimada").font(theme::ui_font(12.0)).color(pal.muted)).on_hover_text("Calculada con el precio publicado. Con «Cuadrar» pones las exactas de tu bróker.");
+                            }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if w::icon_button(ui, ic::TRASH, "Borrar operación").clicked() {

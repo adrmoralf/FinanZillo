@@ -55,6 +55,7 @@ impl Shots {
             "informe" => View::Informe,
             "nominas" => View::Nominas,
             "renta" => View::Renta,
+            "gasolina" => View::Gasolina,
             "ajustes" => View::Ajustes,
             _ => return None,
         })
@@ -77,6 +78,14 @@ impl Shots {
             ws.modal = match opt {
                 "nuevo" | "apunte" => Modal::new_tx(&ws.core),
                 "transferencia" => Modal::new_transfer(),
+                // Repostaje a medio escribir, con lo que va calculando.
+                "repostaje" => {
+                    let mut m = Modal::new_fuel(&ws.core);
+                    if let Modal::Tx(f) = &mut m {
+                        (f.amount, f.litre, f.km) = ("52,40".into(), "1,479".into(), "540".into());
+                    }
+                    m
+                }
                 "ops" => ws.core.portfolio().items.into_iter().next().map(|inv| Modal::Ops(super::forms::OpsForm { inv_id: inv.id, name: inv.name, ty: 0, units: String::new(), amount: String::new(), date: crate::util::today_str(), error: String::new(), broker_units: String::new(), broker_value: "1250,00".into() })).unwrap_or(Modal::None),
                 "ficha-nomina" => ws.core.payslips().last().map(|p| Modal::Payslip { id: p.id }).unwrap_or(Modal::None),
                 "editar" => ws.core.recent(1).first().map(Modal::edit_tx).unwrap_or(Modal::None),
@@ -98,6 +107,15 @@ impl Shots {
                         f.date = crate::util::today_str();
                     }
                     m
+                }
+                // Fondo nuevo con aportación mensual (un fondo cualquiera).
+                "plan" => Modal::Investment(super::forms::InvestmentForm { name: "Fondo mundial (demo)".into(), symbol: "0P00000WLG.F".into(), plan_amount: "150".into(), plan_from: ws.core.default_account(), ..super::forms::InvestmentForm::empty() }),
+                // El mismo ya creado: su aportación queda en curso o estimada.
+                "plan-ops" => {
+                    let plan = crate::ledger::investments::Plan { amount_cents: 15000, day: 1, from_account: ws.core.default_account() };
+                    let id = ws.core.create_investment_with_plan("Fondo mundial (demo)", "yahoo", "0P00000WLG.F", 0.0, 0, None, &plan).expect("se crea");
+                    ws.refresh_prices(true);
+                    Modal::Ops(super::forms::OpsForm { inv_id: id, name: "Fondo mundial (demo)".into(), ty: 0, units: String::new(), amount: String::new(), date: crate::util::today_str(), error: String::new(), broker_units: String::new(), broker_value: String::new() })
                 }
                 "venta" => ws.core.portfolio().items.into_iter().next().map(|inv| Modal::Ops(super::forms::OpsForm { inv_id: inv.id, name: inv.name, ty: 1, units: String::new(), amount: String::new(), date: crate::util::today_str(), error: String::new(), broker_units: String::new(), broker_value: String::new() })).unwrap_or(Modal::None),
                 // Recurrente nuevo igual que el primer gasto del mes (ya pagado).

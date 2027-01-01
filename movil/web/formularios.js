@@ -1,8 +1,8 @@
 // Las hojas para apuntar y editar. Los importes y las fechas los valida el
 // motor: aquí solo se recogen.
 import {
-  accion, aviso, bloque, boton, botonIcono, campo, catDe, cifra, confirma, dato, dec, dia, editable, elige, estado, eur, eurSigno, fecha, grupo, h, hoja, ic,
-  lista, listaCuentas, marca, mayus, mesLargo, nav, navMes, nota, num, numero, oculta, opcionesCategoria, pct, texto, tonoCat, colorPresupuesto, par, CORTOS, partes, tono,
+  accion, aviso, bloque, boton, botonIcono, campo, catDe, cifra, confirma, dato, dec, dec1, dia, editable, elige, estado, eur, eurSigno, fecha, grupo, h, hoja, ic,
+  lista, listaCuentas, litro, marca, mayus, mesLargo, nav, navMes, nota, num, numero, oculta, opcionesCategoria, pct, texto, tonoCat, colorPresupuesto, par, CORTOS, partes, tono,
 } from './base.js';
 import { serie } from './graficas.js';
 import { pide } from './motor.js';
@@ -13,6 +13,29 @@ export const decimal = (v, max) => (v ? dec(v, max) : '');
 const deshacer = (que, id) => aviso(que, { accion: { texto: 'Deshacer', deshacer: true, hacer: () => { try { pide('borrar_movimiento', { id }); } catch (e) { aviso(e.message, { error: true }); } } } });
 export const signo = (c, ty) => oculta((ty === 'ingreso' ? '+' : ty === 'gasto' ? '−' : '') + num(c));
 export const nombreDe = (t) => t.note || t.category_name || 'Sin concepto';
+
+/** Datos opcionales de un repostaje y lo que sale de ellos, según se escriben. */
+function repostaje(f, id) {
+  const sale = h('div', { 'aria-live': 'polite' }); const media = (v) => v && `media ${v}`;
+  const calcula = () => {
+    const r = pide('repostaje', { id, importe: f.importe, litro: f.litro, km: f.km });
+    if (r.error) return sale.replaceChildren(nota('warning', 't-aviso', r.error));
+    const { e, media: m } = r;
+    if (e.litres === null && e.c100 === null) return sale.replaceChildren(h('p', { class: 'pista', estilo: { 'margin-top': '10px' } }, 'Llena el depósito y apunta los km hechos desde la última vez. Si te hacen descuento, pon el precio ya rebajado.'));
+    sale.replaceChildren(h('div', { class: 'datos' },
+      dato('A los 100 km', e.c100 === null ? '—' : eur(e.c100), '', e.c100 !== null && media(m.c100 && eur(m.c100))),
+      dato('Consumo a los 100', e.l100 === null ? '—' : `${dec1(e.l100)} l`, '', e.l100 !== null && media(m.l100 && `${dec1(m.l100)} l`)),
+      dato('Has echado', e.litres === null ? '—' : `${dec1(e.litres)} l`)),
+    e.odd ? nota('warning', 't-aviso', 'Ese consumo no cuadra con un coche: revisa el precio y los km, o si llenaste el depósito.') : '');
+  };
+  const campos = h('div', null, h('div', { class: 'dos' },
+    campo('Precio del litro', numero(f.litro, { placeholder: '1,459', oninput: (e) => { f.litro = e.target.value; calcula(); } }), 'gas-pump'),
+    campo('Km hechos', numero(f.km, { placeholder: '520', oninput: (e) => { f.km = e.target.value; calcula(); } }), 'road-horizon')), sale);
+  const caja = marca('Es un repostaje: calcular cuánto gasta el coche', f.repostaje, (v) => { f.tocado = true; pon(v); });
+  const pon = (v) => { f.repostaje = v; campos.hidden = !v; caja.querySelector('input').checked = v; if (v) calcula(); };
+  pon(f.repostaje);
+  return { nodo: h('div', null, caja, campos), calcula, sugiere: (v) => { if (!f.tocado && !f.litro && !f.km && v !== f.repostaje) pon(v); } };
+}
 
 /** Un movimiento en una lista. */
 export function filaMovimiento(t, conFecha) {
@@ -59,21 +82,24 @@ function categorias(tipo, valor, alCambiar) {
 /** Una categoría guardada; «Otros» es la de reserva y va sin categoría. */
 const catInicial = (id, tipo) => (opcionesCategoria(tipo, id).some(([k]) => k === id) ? id : null);
 
-export function hojaMovimiento({ t, traspaso, tipo = 'gasto', despues } = {}) {
+export function hojaMovimiento({ t, traspaso, tipo = 'gasto', despues, gasolina } = {}) {
   const nuevo = !t && !traspaso;
   const x = t || traspaso || {};
   const f = {
     tipo: traspaso ? 'traspaso' : t?.ty || tipo, importe: editable(x.amount_cents), nota: x.note || '', cat: t ? catInicial(t.category_id, t.ty) : null, adivinada: true,
     cuenta: t ? t.account : estado.cuenta, fecha: x.date || estado.hoy, tags: t?.tags || '', rapido: false,
+    litro: t?.fuel_price ? litro(t.fuel_price) : '', km: t?.fuel_km ? String(t.fuel_km) : '', repostaje: !!gasolina || !!t && (t.fuel_price > 0 || t.fuel_km > 0 || (t.ty === 'gasto' && pide('sugerir', { nota: t.note, tipo: 'gasto' }).gasolina)), tocado: !!gasolina,
     de: traspaso?.from_account || estado.cuenta, a: traspaso?.to_account || '',
   };
   const titulo = () => (f.tipo === 'traspaso' ? (nuevo ? 'Nueva transferencia' : 'Transferencia') : nuevo ? 'Nuevo movimiento' : 'Movimiento');
   const caja = cajaImporte(f, f.tipo);
-  const zona = h('div');
+  const zona = h('div'); let fuel = null;
+  caja.entrada.addEventListener('input', () => { if (f.repostaje) fuel?.calcula(); });
+  if (gasolina) Object.assign(f, gasolina);
   const nomina = t && pide('movimiento', { id: t.id }).nomina;
 
   const pinta = () => {
-    const traspasar = f.tipo === 'traspaso';
+    const traspasar = f.tipo === 'traspaso'; fuel = null;
     let cat; const sugerencias = h('div', { class: 'pildoras', estilo: { 'margin-top': '8px' } });
     let cuentas = h('div');
     const ponCuentas = () => { const n = h('div', null, campo('Cuenta', listaCuentas(f.cuenta, (v) => { f.cuenta = v; }), 'bank')); cuentas.replaceWith(n); cuentas = n; };
@@ -82,14 +108,16 @@ export function hojaMovimiento({ t, traspaso, tipo = 'gasto', despues } = {}) {
       if (g.cuenta && g.cuenta !== f.cuenta) { f.cuenta = g.cuenta; ponCuentas(); }
     };
     const sugiere = (escribe) => {
-      if (!f.nota.trim()) return sugerencias.replaceChildren();
+      if (!f.nota.trim()) { if (escribe) fuel?.sugiere(false); return sugerencias.replaceChildren(); }
       const g = pide('sugerir', { nota: f.nota, tipo: f.tipo });
+      if (escribe) fuel?.sugiere(g.gasolina);
       if (escribe && nuevo && g.conocido) aplica(g);
       const igual = g.notas.length === 1 && g.notas[0].toLowerCase() === f.nota.trim().toLowerCase();
       sugerencias.replaceChildren(...(igual ? [] : g.notas).map((n) => h('button', { type: 'button', class: 'pildora', onclick: () => {
         f.nota = n; concepto.value = n; sugerencias.replaceChildren();
         const g2 = pide('sugerir', { nota: n, tipo: f.tipo });
         if (g2.conocido) { f.adivinada = true; aplica(g2); }
+        fuel?.sugiere(g2.gasolina);
       } }, n)));
     };
     const concepto = texto(f.nota, { placeholder: traspasar ? 'Ahorro mensual…' : 'Supermercado, nómina…', enterkeyhint: 'done', oninput: () => { f.nota = concepto.value; if (!traspasar) sugiere(true); } });
@@ -99,12 +127,13 @@ export function hojaMovimiento({ t, traspaso, tipo = 'gasto', despues } = {}) {
         campo('Fecha', fecha(f.fecha, { onchange: (e) => { f.fecha = e.target.value; } }), 'calendar-blank'));
     } else {
       cat = categorias(f.tipo, f.cat, (v) => { f.cat = v; f.adivinada = false; });
-      hijos.push(sugerencias, h('div', { class: 'campo' }, h('span', { class: 'rotulo' }, ic('tag-simple'), 'Categoría'), cat.nodo),
+      if (f.tipo === 'gasto') fuel = repostaje(f, t?.id);
+      hijos.push(sugerencias, fuel?.nodo, h('div', { class: 'campo' }, h('span', { class: 'rotulo' }, ic('tag-simple'), 'Categoría'), cat.nodo),
         h('div', { class: 'dos' }, cuentas, campo('Fecha', fecha(f.fecha, { onchange: (e) => { f.fecha = e.target.value; } }), 'calendar-blank')),
         campo('Etiquetas (separadas por comas)', texto(f.tags, { placeholder: 'vacaciones, reembolsable', autocapitalize: 'none', oninput: (e) => { f.tags = e.target.value; } }), 'hash'));
       if (nuevo) hijos.push(marca('Guardar también como gasto rápido', f.rapido, (v) => { f.rapido = v; }));
     }
-    zona.replaceChildren(...hijos);
+    zona.replaceChildren(...hijos.filter(Boolean));
     if (!traspasar) ponCuentas();
   };
 
@@ -123,7 +152,7 @@ export function hojaMovimiento({ t, traspaso, tipo = 'gasto', despues } = {}) {
         pide('guardar_transferencia', { id: traspaso?.id, importe: f.importe, t: { from_account: f.de, to_account: f.a, note: f.nota, date: f.fecha } });
         aviso('Transferencia guardada');
       } else {
-        const r = pide('guardar_movimiento', { id: t?.id, importe: f.importe, rapido: f.rapido, m: { ty: f.tipo, category_id: f.cat, note: f.nota, account: f.cuenta, date: f.fecha, tags: f.tags } });
+        const r = pide('guardar_movimiento', { id: t?.id, importe: f.importe, rapido: f.rapido, litro: f.tipo === 'gasto' && f.repostaje ? f.litro : '', km: f.tipo === 'gasto' && f.repostaje ? f.km : '', m: { ty: f.tipo, category_id: f.cat, note: f.nota, account: f.cuenta, date: f.fecha, tags: f.tags } });
         if (nuevo) deshacer(`Apuntado: ${f.nota || 'movimiento'}`, r.id); else aviso('Movimiento actualizado');
       }
       despues?.();
@@ -297,8 +326,8 @@ export function hojaAportar(g, retirar) {
 // ---------- inversiones ----------
 
 export function hojaInversion(i) {
-  const f = { id: i?.id, nombre: i?.name || '', proveedor: i?.provider || 'yahoo', simbolo: i?.symbol || '', unidades: decimal(i?.units, 9), coste: editable(i?.cost_cents), precio: decimal(i?.manual_price, 6) };
-  const zona = h('div');
+  const f = { id: i?.id, nombre: i?.name || '', proveedor: i?.provider || 'yahoo', simbolo: i?.symbol || '', unidades: decimal(i?.units, 9), coste: editable(i?.cost_cents), precio: decimal(i?.manual_price, 6), plan: '', plan_dia: '1', plan_cuenta: estado.cuenta };
+  const zona = h('div'); let propuesto = '';
   const nombre = texto(f.nombre, { placeholder: 'iShares MSCI ACWI', oninput: (e) => { f.nombre = e.target.value; } });
   const pinta = () => {
     if (f.proveedor === 'manual') return zona.replaceChildren(campo('Precio por unidad (€)', numero(f.precio, { oninput: (e) => { f.precio = e.target.value; } })));
@@ -309,18 +338,26 @@ export function hojaInversion(i) {
       res.replaceChildren(h('p', { class: 'pista' }, 'Buscando…'));
       try {
         const r = await conRed('buscar_simbolo', { proveedor: f.proveedor, q });
-        res.replaceChildren(...(r.encontrados.length ? r.encontrados.map((x) => h('button', { type: 'button', class: 'fila', onclick: () => { f.simbolo = x.symbol; simbolo.value = x.symbol; if (!f.nombre.trim()) { f.nombre = x.name; nombre.value = x.name; } res.replaceChildren(); } }, h('span', { class: 'crece' }, h('span', { class: 'n corta', estilo: { display: 'block' } }, x.name), h('span', { class: 'd' }, `${x.symbol} · ${x.exchange}`)))) : [h('p', { class: 'pista' }, 'Sin resultados.')]));
+        res.replaceChildren(...(r.encontrados.length ? r.encontrados.map((x) => h('button', { type: 'button', class: 'fila', onclick: () => { f.simbolo = x.symbol; simbolo.value = x.symbol; if (!f.nombre.trim() || f.nombre === propuesto) { f.nombre = x.name; propuesto = x.name; nombre.value = x.name; } res.replaceChildren(); } }, h('span', { class: 'crece' }, h('span', { class: 'n corta', estilo: { display: 'block' } }, x.name), h('span', { class: 'd' }, `${x.symbol} · ${x.exchange}`)))) : [h('p', { class: 'pista' }, 'Sin resultados.')]));
       } catch (e) { res.replaceChildren(h('p', { class: 't-mal' }, e.message)); }
     };
-    return zona.replaceChildren(h('div', { class: 'fila-flex' }, h('div', { class: 'crece' }, campo('Buscar por nombre o ticker', h('input', { type: 'search', placeholder: 'ishares acwi, bitcoin…', autocomplete: 'off', oninput: (e) => { q = e.target.value; }, onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); busca(); } } }))), boton('Buscar', busca, { clase: 'alineado' })), res, campo('Símbolo', simbolo));
+    return zona.replaceChildren(h('div', { class: 'fila-flex' }, h('div', { class: 'crece' }, campo(f.proveedor === 'yahoo' ? 'Buscar por nombre, ticker o ISIN' : 'Buscar por nombre', h('input', { type: 'search', placeholder: f.proveedor === 'yahoo' ? 'ishares acwi, IE00…' : 'bitcoin…', autocomplete: 'off', oninput: (e) => { q = e.target.value; }, onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); busca(); } } }))), boton('Buscar', busca, { clase: 'alineado' })), res, campo('Símbolo', simbolo));
   };
   pinta();
+  // Lo que se aporta cada mes: crea también su recurrente.
+  const planZona = h('div'); const planPista = h('p', { class: 'pista fina', estilo: { 'margin-top': '8px' } });
+  const cuando = () => { const t = pide('plan_pista', { dia: f.plan_dia }); planPista.textContent = t ? `${t} Si aún no tienes ninguna, deja las unidades vacías. En los fondos, las participaciones se calculan solas cuando se publica su valor, unos días después.` : ''; };
+  const pintaPlan = () => {
+    if (!f.plan.trim()) planZona.replaceChildren();
+    else if (!planZona.firstChild) { planZona.replaceChildren(campo('Cuenta que paga (opcional)', listaCuentas(f.plan_cuenta, (v) => { f.plan_cuenta = v; }, false)), planPista); cuando(); }
+  };
   hoja(i ? 'Editar inversión' : 'Nueva inversión', (cerrar) => [
     grupo([['yahoo', 'Bolsa'], ['coingecko', 'Cripto'], ['manual', 'Manual']], f.proveedor, (v) => { f.proveedor = v; pinta(); }, 'Fuente del precio'), zona, campo('Nombre', nombre),
-    h('div', { class: 'dos' }, campo('Unidades', numero(f.unidades, { placeholder: '0', oninput: (e) => { f.unidades = e.target.value; } })), campo('Coste total (€)', numero(f.coste, { oninput: (e) => { f.coste = e.target.value; } }))),
+    h('div', { class: 'dos' }, campo(i ? 'Unidades' : 'Unidades que tienes', numero(f.unidades, { placeholder: '0', oninput: (e) => { f.unidades = e.target.value; } })), campo('Coste total (€)', numero(f.coste, { oninput: (e) => { f.coste = e.target.value; } }))),
+    !i && h('div', { class: 'dos' }, campo('Aportas al mes (€)', numero('', { oninput: (e) => { f.plan = e.target.value; pintaPlan(); } })), campo('Día', h('input', { type: 'text', inputmode: 'numeric', class: 'mono', value: f.plan_dia, oninput: (e) => { f.plan_dia = e.target.value; cuando(); } }))), !i && planZona,
     i && h('p', { class: 'pista fina', estilo: { 'margin-top': '12px' } }, 'Si ya hay compras o ventas, cambiar unidades o coste apunta un ajuste con la diferencia: el historial se conserva.'),
     i && h('div', { class: 'botones' }, boton('Borrar', () => { cerrar(); confirma(`¿Borrar «${i.name}»?`, i.ventas ? 'Se borran la posición y su historial. Tiene ventas: su ganancia o pérdida dejará de contar en Renta. Si la has vendido entera no hace falta borrarla, queda en «Cerradas».' : 'Se borran la posición y su historial de operaciones. Si la has vendido, apunta mejor la venta en «Compras y ventas»: así cuenta en Renta.', 'Borrar', () => pide('borrar_inversion', { id: i.id })); }, { icono: 'trash', clase: 'bajo peligro' })),
-  ], { guardar: () => { pide('guardar_inversion', f); aviso('Inversión guardada'); preciosAlDia(true); } });
+  ], { guardar: () => { pide('guardar_inversion', f); aviso(!i && f.plan.trim() ? 'Guardada, con su aportación en Recurrentes' : 'Inversión guardada'); preciosAlDia(true); } });
 }
 
 const precio4 = (p) => p.toFixed(4).replace('.', ',');
@@ -331,9 +368,10 @@ export function hojaOperaciones(i) {
     const r = pide('operaciones', { id: i.id });
     const haz = (hacer) => { try { hacer(); c.repinta(); } catch (e) { c.fallo(e); } };
     const linea = (o) => {
-      const uds = o.units === 0 ? '' : `${o.ty === 'ajuste' && o.units > 0 ? '+' : ''}${dec(o.units, 6)} ud`;
-      const eu = o.ty === 'ajuste' ? (o.amount_cents ? `invertido ${eurSigno(o.amount_cents)}` : '') : eur(o.amount_cents);
-      return h('div', { class: 'fila' }, h('span', { class: 'crece' }, h('span', { class: `n ${o.ty === 'venta' ? 't-bien' : o.ty === 'ajuste' ? 'apagado' : ''}` }, mayus(o.ty)), h('span', { class: 'd', estilo: { display: 'block' } }, dia(o.date))),
+      const enCurso = o.auto && o.ty === 'ajuste' && o.units === 0;
+      const uds = o.units === 0 ? '' : o.auto ? `≈ ${dec(o.units, 4)} ud` : `${o.ty === 'ajuste' && o.units > 0 ? '+' : ''}${dec(o.units, 6)} ud`;
+      const eu = enCurso ? eur(o.amount_cents) : o.ty === 'ajuste' ? (o.amount_cents ? `invertido ${eurSigno(o.amount_cents)}` : '') : eur(o.amount_cents);
+      return h('div', { class: 'fila' }, h('span', { class: 'crece' }, h('span', { class: `n ${o.ty === 'venta' ? 't-bien' : o.ty === 'ajuste' ? 'apagado' : ''}` }, enCurso ? 'Aportación en curso' : mayus(o.ty)), h('span', { class: 'd', estilo: { display: 'block' } }, `${dia(o.date)}${o.auto && !enCurso ? ' · estimada' : ''}`)),
         h('span', { class: 'i' }, uds, h('small', null, oculta(eu))), botonIcono('trash', 'Borrar operación', () => confirma('¿Borrar esta operación?', `${mayus(o.ty)} del ${dia(o.date)}. La posición se recalcula.`, 'Borrar', () => { pide('borrar_operacion', { id: o.id }); c.repinta(); })));
     };
     const unidades = numero(f.unidades, { placeholder: '0', oninput: (e) => { f.unidades = e.target.value; } });

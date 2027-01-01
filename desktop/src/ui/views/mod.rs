@@ -4,6 +4,7 @@ mod ajustes;
 mod anual;
 mod cuentas;
 pub mod informe;
+pub mod gasolina;
 mod inversiones;
 mod mes;
 pub mod movimientos;
@@ -38,6 +39,7 @@ pub fn show(ws: &mut Workspace, ui: &mut Ui) {
         View::Inversiones => inversiones::show(ws, ui),
         View::Objetivos => objetivos::show(ws, ui),
         View::Anual => anual::show(ws, ui),
+        View::Gasolina => gasolina::show(ws, ui),
         View::Informe => informe::show(ws, ui),
         View::Ajustes => ajustes::show(ws, ui),
     }
